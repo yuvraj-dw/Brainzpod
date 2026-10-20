@@ -1,0 +1,5 @@
+yt-dlp
+rich
+mutagen
+requests
+pydes
