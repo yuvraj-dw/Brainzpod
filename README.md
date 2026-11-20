@@ -1,6 +1,6 @@
 # BrainzPod
 
-Sync your [ListenBrainz](https://listenbrainz.org/) recommendation playlists, download pristine audio from **JioSaavn** (primary) and **YouTube** (via yt-dlp fallback), embed accurate iTunes metadata + album art, and organize everything into ready-to-sync playlist folders.
+Sync your [Last.fm](https://www.last.fm/) and [ListenBrainz](https://listenbrainz.org/) recommendation playlists, download pristine audio from **JioSaavn** (primary) and **YouTube** (via yt-dlp fallback), embed accurate iTunes metadata + album art, and organize everything into ready-to-sync playlist folders.
 
 Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any offline music library.
 
@@ -16,7 +16,7 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
   - [Python Dependencies](#python-dependencies)
 - [Configuration](#configuration)
 - [Usage](#usage)
-  - [Sync ListenBrainz Playlists](#sync-listenbrainz-playlists)
+  - [Generate & Sync Last.fm Playlists](#generate--sync-lastfm-playlists)
   - [Download a Single Song](#download-a-single-song)
   - [Download an Album](#download-an-album)
   - [Import a Playlist from URL](#import-a-playlist-from-url)
@@ -31,9 +31,10 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 
 ## Features
 
-- **Dual-Provider Downloading** — Fetches original `.mp4` audio streams from JioSaavn first for maximum quality, seamlessly falling back to `yt-dlp` (`.mp3`) if the track isn't available.
-- **Intelligent Duration Matching** — Verifies JioSaavn search results against official iTunes track lengths. Automatically discards bootlegs, remixes, or fake tracks if the duration is off by more than 20 seconds.
-- **Sync ListenBrainz Recommendation Playlists** — Fetches your personalised playlists (Weekly Jams, Weekly Exploration, etc.) directly from ListenBrainz.
+- **Dual-Provider Downloading** — Fetches original 320kbps audio streams from JioSaavn first for maximum quality, seamlessly falling back to `yt-dlp` (`.mp3`) if the track isn't available.
+- **Strict Multi-Factor Verification** — Searches JioSaavn by Artist + Title and verifies candidates against official iTunes track lengths, artist names (with diacritic/accent normalization), and title matching. Completely eliminates wrong-song downloads.
+- **Interactive Playlist Generator Menu** — Select from Last.fm Recommendations, Weekly Charts, Mix (Weekly Jams), Neighbours (taste-match), Library Rotation, or ListenBrainz custom playlists.
+- **Dynamic Track Limits** — Adjust playlist track counts on the fly (e.g. typing `limit 50` in the menu), via CLI (`--limit 50`), or persistently in `config.json`.
 - **Download Single Songs & Full Albums** — Search and download by name or paste an album URL.
 - **Import Playlists from External Sources** — Parse track lists from YouTube, Apple Music, Spotify, and JioSaavn playlist URLs.
 - **Advanced Metadata Embedding** — iTunes-grade ID3/MP4 tags including Title, Artist, Album, Album Artist, Genre, Year, and Cover Art (500x500 or 1000x1000 resolution) using `mutagen`.
@@ -124,8 +125,11 @@ Create a `config.json` in the project root:
 
 ```json
 {
-  "listenbrainz_user": "YOUR_USERNAME",
+  "lastfm_api_key": "YOUR_LASTFM_API_KEY",
+  "lastfm_user": "YOUR_LASTFM_USERNAME",
+  "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
   "music_dir": "./Music",
+  "playlist_limit": 20,
   "bad_words": [
     "slowed",
     "reverb",
@@ -141,8 +145,11 @@ Create a `config.json` in the project root:
 
 | Key                  | Description                                                    |
 | -------------------- | -------------------------------------------------------------- |
-| `listenbrainz_user`  | Your ListenBrainz username (used to fetch recommendation playlists) |
+| `lastfm_api_key`     | Your Last.fm API Key (free from [last.fm/api](https://www.last.fm/api/account/create)) |
+| `lastfm_user`        | Your Last.fm username for generating scrobble playlists        |
+| `listenbrainz_user`  | Your ListenBrainz username (optional fallback / custom lists)  |
 | `music_dir`          | Directory where downloaded music will be saved                 |
+| `playlist_limit`     | Default number of tracks per generated playlist (e.g. 20, 50, 100) |
 | `bad_words`          | Keywords that filter out unwanted remixes or bootlegs from search results |
 
 The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube results.
@@ -151,25 +158,42 @@ The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube r
 
 ## Usage
 
-### Sync ListenBrainz Playlists
+### Generate & Sync Last.fm Playlists
+
+Run the script without arguments to open the interactive playlist generator menu:
 
 ```bash
 py sync.py
 ```
 
-You'll be prompted to select which playlists to sync:
+You'll be presented with a menu of playlists to generate from your Last.fm data:
 
 ```
-Available playlists:
+                          Last.fm Playlist Generator                           
+┌──────┬────────────────────────┬─────────────────────────────────────────────┐
+│  #   │ Playlist               │ Description                                 │
+├──────┼────────────────────────┼─────────────────────────────────────────────┤
+│ [1]  │ Recommendations        │ Discover new tracks similar to your weekly  │
+│      │                        │ listening                                   │
+│ [2]  │ Weekly Chart           │ Your most played tracks from the past week  │
+│ [3]  │ Mix (Weekly Jams)      │ Blend of weekly favorites + new             │
+│      │                        │ recommendations                             │
+│ [4]  │ Neighbours             │ Tracks from artists similar to your top     │
+│      │                        │ artists                                     │
+│ [5]  │ Library Rotation       │ Personal rotation: your all-time top tracks │
+│ [6]  │ ListenBrainz Playlists │ Sync playlists created for your user        │
+└──────┴────────────────────────┴─────────────────────────────────────────────┘
 
-[1] Weekly Exploration...
-[2] Weekly Jams...
-
-Select playlists:
-> 1,2
+Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit):
 ```
 
-Each playlist folder is recreated fresh on every sync (existing folders are removed before downloading).
+- Type a single number (e.g. `1`) or multiple numbers separated by commas (e.g. `1, 3`).
+- Type `all` to generate all Last.fm playlists.
+- Type `limit <N>` (e.g. `limit 50`) right in the menu to update the track count on the fly.
+- You can also set track limit via CLI (`--limit 50`) or permanently in `config.json` (`"playlist_limit": 50`).
+- Unattended CLI flags are also supported: `--weekly`, `--mix`, `--neighbours`, `--library`, `--recommendations`.
+
+Each playlist folder is recreated fresh on every sync.
 
 ---
 
@@ -229,11 +253,11 @@ Downloads all tracks from an external playlist URL. Supported sources are detect
 ## How It Works
 
 ```
-ListenBrainz / CLI Input
+Last.fm / ListenBrainz / CLI Input
         ↓
 Metadata Enrichment (iTunes API)
         ↓
-Primary Source: JioSaavn Search (Verifies via Track Duration)
+Primary Source: JioSaavn Search (Strict Artist + Title + Duration Matching)
         ↓
 Fallback Source: yt-dlp (YouTube Search)
         ↓
@@ -250,8 +274,8 @@ JioSaavn and YouTube are used solely as audio delivery systems. All metadata is 
 
 ### Download Priority
 
-1. **JioSaavn** — Higher quality `.mp4` streams, decrypted and transcoded to `.mp3` via FFmpeg
-2. **yt-dlp (YouTube)** — Fallback if JioSaavn fails or duration doesn't match
+1. **JioSaavn** — 320kbps `.mp4` streams, decrypted and transcoded to `.mp3` via FFmpeg (verifies artist, title, and track duration to eliminate mismatched songs).
+2. **yt-dlp (YouTube)** — Fallback if JioSaavn has no matching track by the requested artist.
 
 ---
 

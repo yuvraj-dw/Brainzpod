@@ -1,0 +1,17 @@
+{
+  "lastfm_api_key": "YOUR_LASTFM_API_KEY",
+  "lastfm_user": "YOUR_LASTFM_USERNAME",
+  "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
+  "music_dir": "./Music",
+  "playlist_limit": 20,
+  "bad_words": [
+    "slowed",
+    "reverb",
+    "sped up",
+    "live",
+    "concert",
+    "8d",
+    "bass boosted",
+    "edit"
+  ]
+}
