@@ -1,12 +1,14 @@
 import re
 import json
 import html
+import time
 import shutil
 import base64
 import unicodedata
 import requests
 import subprocess
 from pathlib import Path
+from urllib.parse import quote_plus, unquote_plus, urlparse
 import sys
 sys.stdout.reconfigure(encoding="utf-8")
 import argparse
@@ -50,7 +52,8 @@ BAD_WORDS = [x.lower() for x in CONFIG["bad_words"]]
 DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
 
 HEADERS = {
-    "User-Agent": "ListenBrainzSync/1.0"
+    "User-Agent": "BrainzPod/1.0",
+    "Accept": "application/json",
 }
 
 
@@ -117,245 +120,241 @@ def get_tracks(playlist_id):
 
     return tracks
 
-def get_lastfm_weekly_tracks(limit=20):
-    """Fetch the user's weekly track chart from Last.fm."""
-    if not LASTFM_API_KEY or not LASTFM_USER or LASTFM_API_KEY == "YOUR_LASTFM_API_KEY":
-        console.print("[danger]Last.fm not configured.[/danger]")
-        console.print("Set 'lastfm_api_key' and 'lastfm_user' in config.json.")
-        console.print("Get a free API key at https://www.last.fm/api/account/create")
-        return []
+def _check_lastfm_user():
+    if not LASTFM_USER or LASTFM_USER == "YOUR_LASTFM_USERNAME":
+        console.print("[danger]Last.fm username not configured.[/danger]")
+        console.print("Set 'lastfm_user' in config.json.")
+        return False
+    return True
 
-    console.print(f"  [info]Fetching Last.fm weekly chart for:[/info] {LASTFM_USER}")
-    url = "http://ws.audioscrobbler.com/2.0/"
-    params = {
-        "method": "user.getweeklytrackchart",
-        "user": LASTFM_USER,
-        "api_key": LASTFM_API_KEY,
-        "format": "json",
-    }
-    try:
-        r = requests.get(url, params=params, headers=HEADERS, timeout=20)
-        if r.status_code != 200:
-            console.print(f"[danger]Last.fm request failed: {r.status_code}[/danger]")
-            return []
-        data = r.json()
-    except Exception as e:
-        console.print(f"[danger]Last.fm fetch failed:[/danger] {e}")
-        return []
 
-    chart = data.get("weeklytrackchart", {}).get("track", [])
-    if isinstance(chart, dict):
-        chart = [chart]
+def fetch_lastfm_station(station_url, limit=20, label=None):
+    """Fetch tracks from a public Last.fm player station JSON URL (no API key required)."""
+    if label:
+        console.print(f"  [info]Fetching {label} from Last.fm station JSON:[/info] {station_url}")
 
     tracks = []
-    for t in chart:
-        artist = ""
-        if isinstance(t.get("artist"), dict):
-            artist = t["artist"].get("#text", "")
-        elif isinstance(t.get("artist"), str):
-            artist = t["artist"]
-        title = t.get("name", "")
-        if artist and title:
-            tracks.append({"artist": artist, "title": title})
-        if limit and len(tracks) >= limit:
+    seen = set()
+    target = limit or 25
+    max_rounds = min(8, max(2, (target // 15) + 2))
+
+    for round_idx in range(max_rounds):
+        if len(tracks) >= target:
             break
 
-    return tracks
-
-
-def get_lastfm_recommendations(limit=20):
-    """Generate NEW recommended tracks from the user's weekly listening via Last.fm similar tracks."""
-    if not LASTFM_API_KEY or not LASTFM_USER or LASTFM_API_KEY == "YOUR_LASTFM_API_KEY":
-        console.print("[danger]Last.fm not configured.[/danger]")
-        console.print("Set 'lastfm_api_key' and 'lastfm_user' in config.json.")
-        console.print("Get a free API key at https://www.last.fm/api/account/create")
-        return []
-
-    # Seed from the user's weekly top tracks (full chart for best seeds)
-    seeds = get_lastfm_weekly_tracks(limit=None)
-    if not seeds:
-        console.print("[warning]No weekly tracks to seed recommendations from.[/warning]")
-        return []
-
-    console.print(f"  [info]Generating recommendations from {len(seeds)} seed tracks (target: {limit})...[/info]")
-
-    seen = set((t["artist"].lower(), t["title"].lower()) for t in seeds)
-    recommended = []
-
-    # Dynamically scale seeds and similar tracks based on target limit
-    seed_count = min(len(seeds), max(8, limit // 2))
-    sim_limit = max(5, min(30, (limit // max(1, seed_count)) + 5))
-
-    for seed in seeds[:seed_count]:
-        if len(recommended) >= limit:
-            break
-        params = {
-            "method": "track.getsimilar",
-            "artist": seed["artist"],
-            "track": seed["title"],
-            "api_key": LASTFM_API_KEY,
-            "format": "json",
-            "limit": sim_limit,
-        }
         try:
-            r = requests.get("http://ws.audioscrobbler.com/2.0/", params=params, headers=HEADERS, timeout=20)
+            r = requests.get(station_url, headers=HEADERS, timeout=20)
             if r.status_code != 200:
-                continue
+                if round_idx == 0:
+                    console.print(f"[danger]Last.fm station request failed: HTTP {r.status_code}[/danger]")
+                break
+
+            ct = r.headers.get("content-type", "")
+            if "json" not in ct.lower():
+                if round_idx == 0:
+                    console.print("[danger]Last.fm returned a non-JSON response for this station URL.[/danger]")
+                break
+
             data = r.json()
-        except Exception:
-            continue
+        except Exception as e:
+            if round_idx == 0:
+                console.print(f"[danger]Last.fm station fetch failed:[/danger] {e}")
+            break
 
-        similar = data.get("similartracks", {}).get("track", [])
-        if isinstance(similar, dict):
-            similar = [similar]
+        playlist = data.get("playlist", [])
+        if not playlist:
+            break
 
-        for t in similar:
+        added_this_round = 0
+        for t in playlist:
+            title = (t.get("name") or t.get("_name") or "").strip()
+            artists = t.get("artists") or []
             artist = ""
-            if isinstance(t.get("artist"), dict):
-                artist = t["artist"].get("name", "") or t["artist"].get("#text", "")
-            elif isinstance(t.get("artist"), str):
-                artist = t["artist"]
-            title = t.get("name", "")
+            if isinstance(artists, list) and artists:
+                first = artists[0]
+                if isinstance(first, dict):
+                    artist = (first.get("name") or first.get("_name") or "").strip()
+                elif isinstance(first, str):
+                    artist = first.strip()
+
             if not artist or not title:
                 continue
+
             key = (artist.lower(), title.lower())
             if key in seen:
                 continue
             seen.add(key)
-            recommended.append({"artist": artist, "title": title})
-            if len(recommended) >= limit:
+
+            entry = {"artist": artist, "title": title}
+            dur = t.get("duration")
+            if isinstance(dur, (int, float)) and dur > 0:
+                entry["duration"] = float(dur)
+
+            for link in (t.get("playlinks") or t.get("_playlinks") or []):
+                if isinstance(link, dict) and link.get("affiliate") == "youtube" and link.get("url"):
+                    entry["youtube_url"] = link["url"]
+                    break
+
+            tracks.append(entry)
+            added_this_round += 1
+
+            if len(tracks) >= target:
                 break
 
-    return recommended
+        if added_this_round == 0:
+            break
+
+        if len(tracks) < target:
+            time.sleep(0.4)
+
+    return tracks[:target] if limit else tracks
+
+
+def _fetch_lastfm_user_station(station, limit=20, label=None):
+    if not _check_lastfm_user():
+        return []
+    user_enc = quote_plus(LASTFM_USER.strip())
+    url = f"https://www.last.fm/player/station/user/{user_enc}/{station}"
+    return fetch_lastfm_station(url, limit=limit, label=label)
+
+
+def get_lastfm_recommendations(limit=20):
+    """Fetch personalized recommended tracks from Last.fm's public station JSON."""
+    return _fetch_lastfm_user_station("recommended", limit=limit, label="Recommendations")
 
 
 def get_lastfm_mix(limit=20):
-    """Favorites + new tracks: weekly top tracks + recommendations combined (Weekly Jams)."""
-    half = max(1, limit // 2)
-    seeds = get_lastfm_weekly_tracks(limit=half)
-    recs = get_lastfm_recommendations(limit=limit - len(seeds))
-    seen = set()
-    out = []
-    for s, r in itertools.zip_longest(seeds, recs):
-        for t in (s, r):
-            if t:
-                key = (t["artist"].lower(), t["title"].lower())
-                if key not in seen:
-                    seen.add(key)
-                    out.append(t)
-                    if len(out) >= limit:
-                        return out
-    return out
+    """Fetch Last.fm Mix (Weekly Jams: favorites + recommendations) from public station JSON."""
+    return _fetch_lastfm_user_station("mix", limit=limit, label="Mix (Weekly Jams)")
 
 
 def get_lastfm_neighbours(limit=20):
-    """Taste-match: discover tracks from artists similar to the user's top artists."""
-    if not LASTFM_API_KEY or not LASTFM_USER:
-        return []
-
-    # Scale number of top artists to check based on target limit
-    artist_fetch_count = max(5, min(25, limit // 2))
-    try:
-        r = requests.get("http://ws.audioscrobbler.com/2.0/", params={
-            "method": "user.gettopartists", "user": LASTFM_USER,
-            "api_key": LASTFM_API_KEY, "format": "json", "limit": artist_fetch_count, "period": "overall",
-        }, headers=HEADERS, timeout=20)
-        if r.status_code != 200:
-            return []
-        data = r.json()
-    except Exception:
-        return []
-    top_artists = data.get("topartists", {}).get("artist", [])
-    if isinstance(top_artists, dict):
-        top_artists = [top_artists]
-
-    seen_artists = set(a.get("name", "").lower() for a in top_artists)
-    seen_tracks = set()
-    out = []
-
-    for a in top_artists:
-        if len(out) >= limit:
-            break
-        artist_name = a.get("name", "")
-        if not artist_name:
-            continue
-        # Find similar artists
-        try:
-            r = requests.get("http://ws.audioscrobbler.com/2.0/", params={
-                "method": "artist.getsimilar", "artist": artist_name,
-                "api_key": LASTFM_API_KEY, "format": "json", "limit": 4,
-            }, headers=HEADERS, timeout=20)
-            if r.status_code != 200:
-                continue
-            sim_data = r.json()
-        except Exception:
-            continue
-        similar = sim_data.get("similarartists", {}).get("artist", [])
-        if isinstance(similar, dict):
-            similar = [similar]
-        for sa in similar:
-            if len(out) >= limit:
-                break
-            sa_name = sa.get("name", "")
-            if not sa_name or sa_name.lower() in seen_artists:
-                continue
-            seen_artists.add(sa_name.lower())
-            # Get top tracks of similar artist
-            try:
-                r = requests.get("http://ws.audioscrobbler.com/2.0/", params={
-                    "method": "artist.gettoptracks", "artist": sa_name,
-                    "api_key": LASTFM_API_KEY, "format": "json", "limit": 4,
-                }, headers=HEADERS, timeout=20)
-                if r.status_code != 200:
-                    continue
-                tdata = r.json()
-            except Exception:
-                continue
-            tracks = tdata.get("toptracks", {}).get("track", [])
-            if isinstance(tracks, dict):
-                tracks = [tracks]
-            for t in tracks:
-                title = t.get("name", "")
-                if not title:
-                    continue
-                key = (sa_name.lower(), title.lower())
-                if key in seen_tracks:
-                    continue
-                seen_tracks.add(key)
-                out.append({"artist": sa_name, "title": title})
-                if len(out) >= limit:
-                    return out
-    return out
+    """Fetch Last.fm Neighbours taste-match tracks from public station JSON."""
+    return _fetch_lastfm_user_station("neighbours", limit=limit, label="Neighbours")
 
 
 def get_lastfm_library(limit=20):
-    """Personal rotation: user's top tracks (library shuffle)."""
-    if not LASTFM_API_KEY or not LASTFM_USER:
+    """Fetch personal library rotation from Last.fm's public station JSON."""
+    return _fetch_lastfm_user_station("library", limit=limit, label="Library Rotation")
+
+
+def get_lastfm_obsessions(limit=20):
+    """Fetch the user's Last.fm Obsessions from public station JSON."""
+    return _fetch_lastfm_user_station("obsessions", limit=limit, label="Obsessions")
+
+
+def get_lastfm_artist_radio(artist, limit=20):
+    """Fetch an Artist Radio station from Last.fm's public station JSON."""
+    if not artist or not artist.strip():
         return []
-    try:
-        r = requests.get("http://ws.audioscrobbler.com/2.0/", params={
-            "method": "user.gettoptracks", "user": LASTFM_USER,
-            "api_key": LASTFM_API_KEY, "format": "json", "limit": limit, "period": "overall",
-        }, headers=HEADERS, timeout=20)
-        if r.status_code != 200:
-            return []
-        data = r.json()
-    except Exception:
-        return []
-    tracks = data.get("toptracks", {}).get("track", [])
-    if isinstance(tracks, dict):
-        tracks = [tracks]
-    out = []
-    for t in tracks:
-        artist = ""
-        if isinstance(t.get("artist"), dict):
-            artist = t["artist"].get("name", "") or t["artist"].get("#text", "")
-        elif isinstance(t.get("artist"), str):
-            artist = t["artist"]
-        title = t.get("name", "")
-        if artist and title:
-            out.append({"artist": artist, "title": title})
-    return out[:limit]
+    artist_enc = quote_plus(artist.strip())
+    url = f"https://www.last.fm/player/station/music/{artist_enc}"
+    return fetch_lastfm_station(url, limit=limit, label=f"Artist Radio ({artist.strip()})")
+
+
+STATION_TITLES = {
+    "recommended": "Recommendations",
+    "recommendations": "Recommendations",
+    "mix": "Mix",
+    "neighbours": "Neighbours",
+    "library": "Library",
+    "obsessions": "Obsessions",
+    "weekly": "Weekly",
+}
+
+
+def get_lastfm_url_tracks(url, limit=20):
+    """Parse a Last.fm station, artist, or user URL into a playlist via public station JSON."""
+    parsed = urlparse(url)
+    path = parsed.path.strip("/")
+    parts = [p for p in path.split("/") if p]
+
+    station_url = None
+    playlist_title = "Station"
+
+    if path.startswith("player/station/"):
+        station_url = url
+        tail = unquote_plus(parts[-1]) if parts else "Station"
+        if len(parts) >= 4 and parts[2] == "user":
+            playlist_title = STATION_TITLES.get(tail.lower(), tail.title())
+        elif len(parts) >= 4 and parts[2] == "music":
+            playlist_title = f"Artist Radio - {tail}"
+        else:
+            playlist_title = tail
+    elif len(parts) >= 2 and parts[0] == "music":
+        artist_part = parts[1]
+        station_url = f"https://www.last.fm/player/station/music/{artist_part}"
+        playlist_title = f"Artist Radio - {unquote_plus(artist_part)}"
+    elif len(parts) >= 2 and parts[0] == "user":
+        user_part = parts[1]
+        known_stations = {"recommended", "mix", "library", "neighbours", "obsessions"}
+        station_part = parts[2] if (len(parts) >= 3 and parts[2] in known_stations) else "mix"
+        station_url = f"https://www.last.fm/player/station/user/{user_part}/{station_part}"
+        playlist_title = STATION_TITLES.get(station_part, station_part.title())
+
+    if not station_url:
+        console.print("[danger]Unsupported Last.fm URL.[/danger] Use a station URL like https://www.last.fm/player/station/user/<user>/recommended or an artist URL.")
+        return playlist_title, []
+
+    tracks = fetch_lastfm_station(station_url, limit=limit, label=playlist_title)
+    return playlist_title, tracks
+
+
+def get_lastfm_weekly_tracks(limit=20):
+    """Fetch weekly top tracks (uses Last.fm Pro API if active, else ListenBrainz weekly stats)."""
+    if LASTFM_API_KEY and LASTFM_API_KEY != "YOUR_LASTFM_API_KEY" and LASTFM_USER:
+        try:
+            r = requests.get("http://ws.audioscrobbler.com/2.0/", params={
+                "method": "user.getweeklytrackchart",
+                "user": LASTFM_USER,
+                "api_key": LASTFM_API_KEY,
+                "format": "json",
+            }, headers=HEADERS, timeout=20)
+            if r.status_code == 200:
+                data = r.json()
+                if "error" not in data:
+                    chart = data.get("weeklytrackchart", {}).get("track", [])
+                    if isinstance(chart, dict):
+                        chart = [chart]
+                    tracks = []
+                    for t in chart:
+                        artist = t["artist"].get("#text", "") if isinstance(t.get("artist"), dict) else (t.get("artist") or "")
+                        title = t.get("name", "")
+                        if artist and title:
+                            tracks.append({"artist": artist, "title": title})
+                        if limit and len(tracks) >= limit:
+                            break
+                    if tracks:
+                        return tracks
+            elif r.status_code == 403:
+                console.print("  [warning]Last.fm's weekly chart API now requires Last.fm Pro.[/warning]")
+        except Exception:
+            pass
+
+    if LB_USER and LB_USER != "YOUR_LISTENBRAINZ_USERNAME":
+        console.print(f"  [info]Fetching weekly top tracks from ListenBrainz for:[/info] {LB_USER}")
+        try:
+            r = requests.get(
+                f"https://api.listenbrainz.org/1/stats/user/{quote_plus(LB_USER)}/recordings",
+                params={"range": "week", "count": limit or 25},
+                headers=HEADERS,
+                timeout=20
+            )
+            if r.status_code == 200:
+                recordings = r.json().get("payload", {}).get("recordings", [])
+                tracks = [
+                    {"artist": rec.get("artist_name", "").strip(), "title": rec.get("track_name", "").strip()}
+                    for rec in recordings
+                    if rec.get("artist_name") and rec.get("track_name")
+                ]
+                if tracks:
+                    return tracks[:limit] if limit else tracks
+        except Exception as e:
+            console.print(f"[danger]ListenBrainz weekly stats fetch failed:[/danger] {e}")
+
+    console.print("[warning]Weekly Chart is not exposed via Last.fm's free JSON endpoints.[/warning]")
+    console.print("Use [bold cyan]Mix (Weekly Jams)[/bold cyan] or [bold cyan]Library Rotation[/bold cyan], or configure 'listenbrainz_user' in config.json.")
+    return []
 
 
 def get_youtube_tracks(url):
@@ -511,37 +510,53 @@ def get_jiosaavn_tracks(url):
 
 
 def enrich_metadata(track):
-    query = f"{track['title']} {track['artist']}"
+    query = f"{track['title']} {track['artist']}".strip()
 
     url = "https://itunes.apple.com/search"
 
     params = {
         "term": query,
         "entity": "song",
-        "limit": 1
+        "limit": 5
     }
 
     try:
         r = requests.get(url, params=params, timeout=20)
         data = r.json()
 
-        if data["resultCount"] > 0:
-            item = data["results"][0]
+        results = data.get("results", [])
+        if results:
+            item = None
+            expected_artist = track.get("artist", "").strip()
+            expected_title = track.get("title", "").strip()
 
-            track["title"] = item.get("trackName", track.get("title"))
-            track["artist"] = item.get("artistName", track.get("artist"))
-            track["album"] = item.get("collectionName")
-            track["genre"] = item.get("primaryGenreName")
-            track["year"] = item.get("releaseDate", "")[:4]
-            track["duration"] = (item.get("trackTimeMillis") or 0) / 1000.0
+            if expected_artist:
+                for cand in results:
+                    if (
+                        artists_match(expected_artist, cand.get("artistName", ""))
+                        and titles_match(expected_title, cand.get("trackName", ""))
+                    ):
+                        item = cand
+                        break
+            else:
+                item = results[0]
 
-            art = item.get("artworkUrl100")
+            if item:
+                track["title"] = item.get("trackName", track.get("title"))
+                track["artist"] = item.get("artistName", track.get("artist"))
+                track["album"] = item.get("collectionName")
+                track["genre"] = item.get("primaryGenreName")
+                track["year"] = item.get("releaseDate", "")[:4]
+                itunes_dur = (item.get("trackTimeMillis") or 0) / 1000.0
+                if itunes_dur > 0:
+                    track["duration"] = itunes_dur
 
-            if art:
-                track["cover_url"] = art.replace(
-                    "100x100",
-                    "1000x1000"
-                )
+                art = item.get("artworkUrl100")
+                if art:
+                    track["cover_url"] = art.replace(
+                        "100x100",
+                        "1000x1000"
+                    )
 
     except Exception as e:
         print("Metadata fetch failed:", e)
@@ -730,49 +745,49 @@ def download_song(track, outdir):
             console.print("  [warning]No matching artist/track found on JioSaavn. Falling back to yt-dlp.[/warning]")
 
     # 3. Fallback to yt-dlp (YouTube)
+    def _run_ytdlp_audio(target):
+        cmd = [
+            sys.executable,
+            "-m",
+            "yt_dlp",
+            target,
+            "--extract-audio",
+            "--audio-format",
+            "mp3",
+            "--audio-quality",
+            "0",
+            "-f",
+            "bestaudio/best",
+            "--no-playlist",
+            "--no-update",
+            "--output",
+            str(outdir / f"{safe_name}.%(ext)s"),
+        ]
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+        )
+
     yt_query = f"{title} {artist} official audio" if (artist and artist.lower() not in title.lower()) else f"{title} official audio"
     console.print(f"  [info]Searching YouTube:[/info] {yt_query}")
 
-    cmd = [
-        sys.executable,
-        "-m",
-        "yt_dlp",
+    result = _run_ytdlp_audio(f"ytsearch1:{yt_query}")
+    if result.returncode == 0 and final_mp3.exists():
+        return final_mp3
 
-        f"ytsearch1:{yt_query}",
-
-        "--extract-audio",
-
-        "--audio-format",
-        "mp3",
-
-        "--audio-quality",
-        "0",
-
-        "-f",
-        "bestaudio/best",
-
-        "--no-playlist",
-        "--no-update",
-
-        "--output",
-        str(outdir / f"{safe_name}.%(ext)s")
-    ]
-
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="ignore"
-    )
+    if track.get("youtube_url"):
+        console.print(f"  [warning]YouTube search failed, trying Last.fm playlink:[/warning] {track['youtube_url']}")
+        result = _run_ytdlp_audio(track["youtube_url"])
+        if result.returncode == 0 and final_mp3.exists():
+            return final_mp3
 
     if result.returncode != 0:
         print("yt-dlp failed")
         print(result.stderr[:1000])
         return None
-
-    if final_mp3.exists():
-        return final_mp3
 
     print("MP3 not found after download")
     return None
@@ -1027,59 +1042,87 @@ def select_playlists(playlists):
 
 def show_lastfm_menu(limit=DEFAULT_LIMIT):
     """Interactive menu for selecting and generating Last.fm playlists."""
-    if not LASTFM_API_KEY or not LASTFM_USER or LASTFM_API_KEY == "YOUR_LASTFM_API_KEY":
-        console.print("\n[danger]Last.fm is not configured.[/danger]")
-        console.print("Please set [bold cyan]'lastfm_api_key'[/bold cyan] and [bold cyan]'lastfm_user'[/bold cyan] in config.json.")
-        console.print("Get a free API key at https://www.last.fm/api/account/create\n")
+    has_lfm_user = bool(LASTFM_USER and LASTFM_USER != "YOUR_LASTFM_USERNAME")
+    has_lb_user = bool(LB_USER and LB_USER != "YOUR_LISTENBRAINZ_USERNAME")
+
+    if not has_lfm_user and not has_lb_user:
+        console.print("\n[danger]Last.fm username is not configured.[/danger]")
+        console.print("Please set [bold cyan]'lastfm_user'[/bold cyan] in config.json (no API key required!).\n")
         return []
 
     current_limit = {"val": limit}
+    options = []
 
-    options = [
-        {
-            "id": "recommendations",
-            "name": "Recommendations",
-            "title": f"Last.fm Recommendations - {LASTFM_USER}",
-            "desc": "Discover new tracks similar to your weekly listening",
-            "fetch": lambda: get_lastfm_recommendations(limit=current_limit["val"]),
-        },
-        {
-            "id": "weekly",
-            "name": "Weekly Chart",
-            "title": f"Last.fm Weekly - {LASTFM_USER}",
-            "desc": "Your most played tracks from the past week",
-            "fetch": lambda: get_lastfm_weekly_tracks(limit=current_limit["val"]),
-        },
-        {
-            "id": "mix",
-            "name": "Mix (Weekly Jams)",
-            "title": f"Last.fm Mix - {LASTFM_USER}",
-            "desc": "Blend of weekly favorites + new recommendations",
-            "fetch": lambda: get_lastfm_mix(limit=current_limit["val"]),
-        },
-        {
-            "id": "neighbours",
-            "name": "Neighbours",
-            "title": f"Last.fm Neighbours - {LASTFM_USER}",
-            "desc": "Tracks from artists similar to your top artists",
-            "fetch": lambda: get_lastfm_neighbours(limit=current_limit["val"]),
-        },
-        {
-            "id": "library",
-            "name": "Library Rotation",
-            "title": f"Last.fm Library - {LASTFM_USER}",
-            "desc": "Personal rotation: your all-time top tracks",
-            "fetch": lambda: get_lastfm_library(limit=current_limit["val"]),
-        },
-    ]
+    if has_lfm_user:
+        options.extend([
+            {
+                "id": "recommendations",
+                "name": "Recommendations",
+                "title": STATION_TITLES["recommendations"],
+                "desc": "Personalized discoveries from Last.fm station JSON",
+                "fetch": lambda: get_lastfm_recommendations(limit=current_limit["val"]),
+                "batch": True,
+            },
+            {
+                "id": "mix",
+                "name": "Mix (Weekly Jams)",
+                "title": STATION_TITLES["mix"],
+                "desc": "Blend of your favorites + new recommendations",
+                "fetch": lambda: get_lastfm_mix(limit=current_limit["val"]),
+                "batch": True,
+            },
+            {
+                "id": "neighbours",
+                "name": "Neighbours",
+                "title": STATION_TITLES["neighbours"],
+                "desc": "Taste-match: tracks from similar listeners",
+                "fetch": lambda: get_lastfm_neighbours(limit=current_limit["val"]),
+                "batch": True,
+            },
+            {
+                "id": "library",
+                "name": "Library Rotation",
+                "title": STATION_TITLES["library"],
+                "desc": "Personal rotation from your Last.fm library",
+                "fetch": lambda: get_lastfm_library(limit=current_limit["val"]),
+                "batch": True,
+            },
+            {
+                "id": "obsessions",
+                "name": "Obsessions",
+                "title": STATION_TITLES["obsessions"],
+                "desc": "Tracks you've set as Obsessions on Last.fm",
+                "fetch": lambda: get_lastfm_obsessions(limit=current_limit["val"]),
+                "batch": True,
+            },
+            {
+                "id": "weekly",
+                "name": "Weekly Chart",
+                "title": STATION_TITLES["weekly"],
+                "desc": "Weekly top tracks (ListenBrainz stats / Last.fm Pro)",
+                "fetch": lambda: get_lastfm_weekly_tracks(limit=current_limit["val"]),
+                "batch": has_lb_user,
+            },
+        ])
 
-    if LB_USER:
+    options.append({
+        "id": "artist_radio",
+        "name": "Artist Radio",
+        "title": "Artist Radio",
+        "desc": "Similar tracks radio for any artist (Last.fm JSON)",
+        "fetch": "artist_radio",
+        "limit_ref": current_limit,
+        "batch": False,
+    })
+
+    if has_lb_user:
         options.append({
             "id": "listenbrainz",
             "name": "ListenBrainz Playlists",
             "title": "ListenBrainz Playlists",
             "desc": f"Sync playlists created for {LB_USER}",
             "fetch": "listenbrainz",
+            "batch": False,
         })
 
     table = Table(
@@ -1098,11 +1141,12 @@ def show_lastfm_menu(limit=DEFAULT_LIMIT):
 
     console.print()
     console.print(table)
-    console.print(f"[dim]User: [bold cyan]{LASTFM_USER}[/bold cyan] | Target: [bold cyan]{current_limit['val']}[/bold cyan] tracks/playlist (type [bold yellow]'limit <N>'[/bold yellow] to change)[/dim]\n")
+    user_display = LASTFM_USER if has_lfm_user else LB_USER
+    console.print(f"[dim]User: [bold cyan]{user_display}[/bold cyan] | Target: [bold cyan]{current_limit['val']}[/bold cyan] tracks/playlist (type [bold yellow]'limit <N>'[/bold yellow] to change)[/dim]\n")
 
     while True:
         choice = Prompt.ask(
-            f"[bold yellow]Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit)[/bold yellow]"
+            "[bold yellow]Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit)[/bold yellow]"
         ).strip()
 
         if not choice:
@@ -1125,8 +1169,7 @@ def show_lastfm_menu(limit=DEFAULT_LIMIT):
                 continue
 
         if choice.lower() == "all":
-            # Select all Last.fm options (excluding ListenBrainz)
-            return [opt for opt in options if opt["id"] != "listenbrainz"]
+            return [opt for opt in options if opt.get("batch")]
 
         selected = []
         try:
@@ -1170,31 +1213,44 @@ def main():
     parser.add_argument(
         "--weekly",
         action="store_true",
-        help="Sync your Last.fm weekly listened chart"
+        help="Sync weekly listened chart (ListenBrainz stats / Last.fm Pro)"
     )
 
     parser.add_argument(
         "--mix",
         action="store_true",
-        help="Weekly Jams: favorites + new tracks combined"
+        help="Last.fm Mix (Weekly Jams): favorites + new tracks"
     )
 
     parser.add_argument(
         "--neighbours",
         action="store_true",
-        help="Taste-match: tracks from similar users"
+        help="Last.fm Neighbours: tracks from similar listeners"
     )
 
     parser.add_argument(
         "--library",
         action="store_true",
-        help="Personal rotation: your top tracks"
+        help="Last.fm Library Rotation: personal library shuffle"
+    )
+
+    parser.add_argument(
+        "--obsessions",
+        action="store_true",
+        help="Last.fm Obsessions: tracks set as Obsessions"
     )
 
     parser.add_argument(
         "--recommendations",
         action="store_true",
-        help="Last.fm recommendations from weekly listening"
+        help="Last.fm Recommendations station"
+    )
+
+    parser.add_argument(
+        "--artist",
+        type=str,
+        default="",
+        help="Last.fm Artist Radio for a given artist name"
     )
 
     args = parser.parse_args()
@@ -1229,6 +1285,8 @@ def main():
                 playlist_title, tracks = get_spotify_tracks(url)
             elif "jiosaavn.com" in url:
                 playlist_title, tracks = get_jiosaavn_tracks(url)
+            elif "last.fm" in url:
+                playlist_title, tracks = get_lastfm_url_tracks(url, limit=limit)
             else:
                 print("Unsupported platform URL")
                 return
@@ -1242,18 +1300,23 @@ def main():
             print("To sync a specific playlist URL, use: py sync.py playlist <url>")
             return
 
-    elif args.weekly or args.mix or args.neighbours or args.library or args.recommendations:
+    elif args.weekly or args.mix or args.neighbours or args.library or args.obsessions or args.recommendations or args.artist:
         # Optional CLI flags for unattended/direct execution
-        if args.weekly:
-            playlists = [{"title": f"Last.fm Weekly - {LASTFM_USER}", "id": "weekly", "fetch": lambda: get_lastfm_weekly_tracks(limit=limit)}]
+        if args.artist:
+            artist_name = args.artist.strip()
+            playlists = [{"title": f"Artist Radio - {artist_name}", "id": "artist_radio", "fetch": lambda a=artist_name: get_lastfm_artist_radio(a, limit=limit)}]
+        elif args.weekly:
+            playlists = [{"title": STATION_TITLES["weekly"], "id": "weekly", "fetch": lambda: get_lastfm_weekly_tracks(limit=limit)}]
         elif args.mix:
-            playlists = [{"title": f"Last.fm Mix - {LASTFM_USER}", "id": "mix", "fetch": lambda: get_lastfm_mix(limit=limit)}]
+            playlists = [{"title": STATION_TITLES["mix"], "id": "mix", "fetch": lambda: get_lastfm_mix(limit=limit)}]
         elif args.neighbours:
-            playlists = [{"title": f"Last.fm Neighbours - {LASTFM_USER}", "id": "neighbours", "fetch": lambda: get_lastfm_neighbours(limit=limit)}]
+            playlists = [{"title": STATION_TITLES["neighbours"], "id": "neighbours", "fetch": lambda: get_lastfm_neighbours(limit=limit)}]
         elif args.library:
-            playlists = [{"title": f"Last.fm Library - {LASTFM_USER}", "id": "library", "fetch": lambda: get_lastfm_library(limit=limit)}]
+            playlists = [{"title": STATION_TITLES["library"], "id": "library", "fetch": lambda: get_lastfm_library(limit=limit)}]
+        elif args.obsessions:
+            playlists = [{"title": STATION_TITLES["obsessions"], "id": "obsessions", "fetch": lambda: get_lastfm_obsessions(limit=limit)}]
         else:
-            playlists = [{"title": f"Last.fm Recommendations - {LASTFM_USER}", "id": "recommendations", "fetch": lambda: get_lastfm_recommendations(limit=limit)}]
+            playlists = [{"title": STATION_TITLES["recommendations"], "id": "recommendations", "fetch": lambda: get_lastfm_recommendations(limit=limit)}]
 
     else:
         # Interactive Last.fm Playlist Menu
@@ -1270,6 +1333,15 @@ def main():
                 else:
                     chosen_lb = select_playlists(lb_playlists)
                     playlists.extend(chosen_lb)
+            elif opt["id"] == "artist_radio":
+                artist_name = Prompt.ask("[bold yellow]Enter artist name for Artist Radio[/bold yellow]").strip()
+                if artist_name:
+                    target_lim = opt["limit_ref"]["val"]
+                    playlists.append({
+                        "title": f"Artist Radio - {artist_name}",
+                        "id": "artist_radio",
+                        "fetch": lambda a=artist_name, lim=target_lim: get_lastfm_artist_radio(a, limit=lim),
+                    })
             else:
                 playlists.append({
                     "title": opt["title"],

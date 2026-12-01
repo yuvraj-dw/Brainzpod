@@ -49,21 +49,20 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 
 ```
 Music/
-├── Weekly Jams/
-│   ├── Joji - Slow Dancing in the Dark.mp4
-│   ├── Kendrick Lamar - luther.mp4
+├── Recommendations/
+│   ├── Slow Dancing in the Dark.mp3
 │   └── ...
 │
-├── Weekly Exploration/
-│   ├── Elvis Presley - Can't Help Falling in Love.mp3
+├── Mix/
+│   ├── Can't Help Falling in Love.mp3
 │   └── ...
 │
 ├── Qala (Soundtrack from the Netflix Film)/
-│   ├── Amit Trivedi - Ghodey Pe Sawaar.mp4
+│   ├── Ghodey Pe Sawaar.mp3
 │   └── ...
 │
 └── Singles/
-    └── Nujabes - Aruarian Dance.mp4
+    └── Aruarian Dance.mp3
 ```
 
 All files contain:
@@ -125,7 +124,6 @@ Create a `config.json` in the project root:
 
 ```json
 {
-  "lastfm_api_key": "YOUR_LASTFM_API_KEY",
   "lastfm_user": "YOUR_LASTFM_USERNAME",
   "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
   "music_dir": "./Music",
@@ -145,9 +143,9 @@ Create a `config.json` in the project root:
 
 | Key                  | Description                                                    |
 | -------------------- | -------------------------------------------------------------- |
-| `lastfm_api_key`     | Your Last.fm API Key (free from [last.fm/api](https://www.last.fm/api/account/create)) |
-| `lastfm_user`        | Your Last.fm username for generating scrobble playlists        |
-| `listenbrainz_user`  | Your ListenBrainz username (optional fallback / custom lists)  |
+| `lastfm_user`        | Your Last.fm username (no Last.fm API key or Pro required)     |
+| `listenbrainz_user`  | Your ListenBrainz username (used for weekly stats & custom lists) |
+| `lastfm_api_key`     | *(Optional)* Last.fm API key (only used if you have Last.fm Pro for weekly charts) |
 | `music_dir`          | Directory where downloaded music will be saved                 |
 | `playlist_limit`     | Default number of tracks per generated playlist (e.g. 20, 50, 100) |
 | `bad_words`          | Keywords that filter out unwanted remixes or bootlegs from search results |
@@ -160,7 +158,7 @@ The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube r
 
 ### Generate & Sync Last.fm Playlists
 
-Run the script without arguments to open the interactive playlist generator menu:
+Run the script without arguments to open the interactive playlist generator menu (reads Last.fm's public station JSON directly — **no Last.fm API key or Pro subscription needed**):
 
 ```bash
 py sync.py
@@ -173,25 +171,28 @@ You'll be presented with a menu of playlists to generate from your Last.fm data:
 ┌──────┬────────────────────────┬─────────────────────────────────────────────┐
 │  #   │ Playlist               │ Description                                 │
 ├──────┼────────────────────────┼─────────────────────────────────────────────┤
-│ [1]  │ Recommendations        │ Discover new tracks similar to your weekly  │
-│      │                        │ listening                                   │
-│ [2]  │ Weekly Chart           │ Your most played tracks from the past week  │
-│ [3]  │ Mix (Weekly Jams)      │ Blend of weekly favorites + new             │
+│ [1]  │ Recommendations        │ Personalized discoveries from Last.fm       │
+│      │                        │ station JSON                                │
+│ [2]  │ Mix (Weekly Jams)      │ Blend of your favorites + new               │
 │      │                        │ recommendations                             │
-│ [4]  │ Neighbours             │ Tracks from artists similar to your top     │
-│      │                        │ artists                                     │
-│ [5]  │ Library Rotation       │ Personal rotation: your all-time top tracks │
-│ [6]  │ ListenBrainz Playlists │ Sync playlists created for your user        │
+│ [3]  │ Neighbours             │ Taste-match: tracks from similar listeners  │
+│ [4]  │ Library Rotation       │ Personal rotation from your Last.fm library │
+│ [5]  │ Obsessions             │ Tracks you've set as Obsessions on Last.fm  │
+│ [6]  │ Weekly Chart           │ Weekly top tracks (ListenBrainz stats /     │
+│      │                        │ Last.fm Pro)                                │
+│ [7]  │ Artist Radio           │ Similar tracks radio for any artist         │
+│      │                        │ (Last.fm JSON)                              │
+│ [8]  │ ListenBrainz Playlists │ Sync playlists created for your user        │
 └──────┴────────────────────────┴─────────────────────────────────────────────┘
 
 Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit):
 ```
 
 - Type a single number (e.g. `1`) or multiple numbers separated by commas (e.g. `1, 3`).
-- Type `all` to generate all Last.fm playlists.
+- Type `all` to generate all user Last.fm playlists.
 - Type `limit <N>` (e.g. `limit 50`) right in the menu to update the track count on the fly.
 - You can also set track limit via CLI (`--limit 50`) or permanently in `config.json` (`"playlist_limit": 50`).
-- Unattended CLI flags are also supported: `--weekly`, `--mix`, `--neighbours`, `--library`, `--recommendations`.
+- Unattended CLI flags are also supported: `--recommendations`, `--mix`, `--neighbours`, `--library`, `--obsessions`, `--weekly`, `--artist "The Marías"`.
 
 Each playlist folder is recreated fresh on every sync.
 
@@ -240,13 +241,14 @@ Downloads all tracks from an external playlist URL. Supported sources are detect
 
 ## Supported Playlist Sources
 
-| Source       | URL Format Example                                    |
-| ------------ | ----------------------------------------------------- |
-| **ListenBrainz** | Fetched automatically for your configured user    |
-| **YouTube**      | `https://youtube.com/playlist?list=...`            |
-| **Apple Music**  | `https://music.apple.com/.../playlist/...`         |
-| **Spotify**      | `https://open.spotify.com/playlist/...`            |
-| **JioSaavn**     | `https://www.jiosaavn.com/playlist/...`            |
+| Source           | URL Format Example                                         |
+| ---------------- | ---------------------------------------------------------- |
+| **Last.fm**      | `https://www.last.fm/player/station/user/...` or artist URL |
+| **ListenBrainz** | Fetched automatically for your configured user             |
+| **YouTube**      | `https://youtube.com/playlist?list=...`                    |
+| **Apple Music**  | `https://music.apple.com/.../playlist/...`                 |
+| **Spotify**      | `https://open.spotify.com/playlist/...`                    |
+| **JioSaavn**     | `https://www.jiosaavn.com/playlist/...`                    |
 
 ---
 

@@ -1,5 +1,4 @@
 {
-  "lastfm_api_key": "YOUR_LASTFM_API_KEY",
   "lastfm_user": "YOUR_LASTFM_USERNAME",
   "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
   "music_dir": "./Music",
