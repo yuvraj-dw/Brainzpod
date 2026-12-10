@@ -8,7 +8,7 @@ import unicodedata
 import requests
 import subprocess
 from pathlib import Path
-from urllib.parse import quote_plus, unquote_plus, urlparse
+from urllib.parse import quote, quote_plus, unquote_plus, urlparse
 import sys
 sys.stdout.reconfigure(encoding="utf-8")
 import argparse
@@ -26,14 +26,17 @@ console = Console(theme=Theme({
     "success": "bold green"
 }))
 
-from mutagen.id3 import TPE2
 from mutagen.id3 import (
     ID3,
     TIT2,
     TPE1,
+    TPE2,
     TALB,
     TCON,
     TYER,
+    TRCK,
+    TPOS,
+    USLT,
     APIC,
 )
 from mutagen.mp4 import MP4, MP4Cover
@@ -50,6 +53,7 @@ LASTFM_USER = CONFIG.get("lastfm_user", "")
 MUSIC_DIR = Path(CONFIG["music_dir"])
 BAD_WORDS = [x.lower() for x in CONFIG["bad_words"]]
 DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
+EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 
 HEADERS = {
     "User-Agent": "BrainzPod/1.0",
@@ -59,6 +63,20 @@ HEADERS = {
 
 def sanitize(name):
     return re.sub(r'[\\/*?:"<>|]', "", name)
+
+
+def format_album_filename(title, track_number, track_count=None, disc_number=1, disc_count=1):
+    """Build a zero-padded track-prefixed filename stem for album tracks."""
+    safe_title = sanitize(title or "").strip() or f"Track {track_number}"
+    track_width = max(2, len(str(int(track_count or track_number))))
+    track_part = f"{int(track_number):0{track_width}d}"
+
+    if int(disc_count or 1) > 1:
+        disc_width = len(str(int(disc_count)))
+        disc_part = f"{int(disc_number or 1):0{disc_width}d}"
+        return f"{disc_part}-{track_part} - {safe_title}"
+
+    return f"{track_part} - {safe_title}"
 
 
 def get_playlists():
@@ -550,6 +568,14 @@ def enrich_metadata(track):
                 itunes_dur = (item.get("trackTimeMillis") or 0) / 1000.0
                 if itunes_dur > 0:
                     track["duration"] = itunes_dur
+                if item.get("trackNumber"):
+                    track["track_number"] = int(item["trackNumber"])
+                if item.get("trackCount"):
+                    track["track_count"] = int(item["trackCount"])
+                if item.get("discNumber"):
+                    track["disc_number"] = int(item["discNumber"])
+                if item.get("discCount"):
+                    track["disc_count"] = int(item["discCount"])
 
                 art = item.get("artworkUrl100")
                 if art:
@@ -673,12 +699,12 @@ def get_dec_url(enc_url):
     return dec_url
 
 
-def download_song(track, outdir):
+def download_song(track, outdir, filename_stem=None):
     artist = track.get("artist", "").strip()
     title = track.get("title", "").strip()
     expected_duration = track.get("duration", 0) or 0
 
-    safe_name = sanitize(title)
+    safe_name = sanitize(filename_stem) if filename_stem else sanitize(title)
     final_mp3 = outdir / f"{safe_name}.mp3"
 
     if final_mp3.exists():
@@ -761,7 +787,7 @@ def download_song(track, outdir):
             "--no-playlist",
             "--no-update",
             "--output",
-            str(outdir / f"{safe_name}.%(ext)s"),
+            str(outdir / f"{safe_name.replace('%', '%%')}.%(ext)s"),
         ]
         return subprocess.run(
             cmd,
@@ -793,39 +819,232 @@ def download_song(track, outdir):
     return None
 
 
-def embed_metadata(file_path, track):
-    file_str = str(file_path)
+_LRC_META_RE = re.compile(r"^\[(?:ar|ti|al|au|by|length|re|ve|offset):.*\]$", re.IGNORECASE)
+_LRC_TIME_RE = re.compile(r"\[\d{1,3}:\d{2}(?:[.:]\d{1,3})?\]")
+_LRC_WORD_RE = re.compile(r"<\d{1,3}:\d{2}(?:[.:]\d{1,3})?>")
+
+
+def normalize_lyrics(text):
+    """Normalize line endings and collapse excess blank lines in plain lyrics."""
+    if not text:
+        return None
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
+    return normalized or None
+
+
+def strip_lrc_timestamps(text):
+    """Convert synced LRC text to clean plain lyrics by stripping metadata tags and timestamps."""
+    if not text:
+        return None
+    lines = []
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if _LRC_META_RE.match(line.strip()):
+            continue
+        cleaned = _LRC_WORD_RE.sub("", _LRC_TIME_RE.sub("", line)).strip()
+        lines.append(cleaned)
+    return normalize_lyrics("\n".join(lines))
+
+
+def _extract_lrclib_lyrics(item):
+    if not item or item.get("instrumental"):
+        return None
+    plain = normalize_lyrics(item.get("plainLyrics"))
+    if plain:
+        return plain
+    return strip_lrc_timestamps(item.get("syncedLyrics"))
+
+
+def _primary_artist(artist):
+    if not artist:
+        return ""
+    return re.split(r"\s*(?:,|&|\bfeat\.?|\bft\.?)\s*", artist, maxsplit=1, flags=re.IGNORECASE)[0].strip()
+
+
+def _select_lrclib_candidate(results, title, artist, album="", duration=0):
+    if not isinstance(results, list):
+        return None
+    candidates = []
+    alb_norm = clean_str(album)
+    for item in results:
+        cand_title = item.get("trackName", "")
+        cand_artist = item.get("artistName", "")
+        if not titles_match(title, cand_title):
+            continue
+        if artist and not artists_match(artist, cand_artist):
+            continue
+        dur = item.get("duration") or 0
+        dur_diff = abs(dur - duration) if (duration and dur) else 0
+        if duration and dur and dur_diff > 20:
+            continue
+        text = _extract_lrclib_lyrics(item)
+        if not text:
+            continue
+        score = 100 - dur_diff
+        if (item.get("plainLyrics") or "").strip():
+            score += 5
+        if alb_norm and alb_norm in clean_str(item.get("albumName", "")):
+            score += 5
+        candidates.append((score, text))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
+def _fetch_lrclib_lyrics(title, artist, album="", duration=0):
+    try:
+        if artist:
+            params = {"track_name": title, "artist_name": artist}
+            if album:
+                params["album_name"] = album
+            if duration and duration > 0:
+                params["duration"] = int(round(duration))
+
+            r = requests.get("https://lrclib.net/api/get", params=params, headers=HEADERS, timeout=8)
+            if r.status_code == 200:
+                data = r.json()
+                if data.get("instrumental"):
+                    return None, True
+                text = _extract_lrclib_lyrics(data)
+                if text:
+                    return text, False
+
+        search_queries = [{"q": f"{title} {artist}".strip()}]
+        primary = _primary_artist(artist)
+        if primary and primary != artist:
+            search_queries.append({"track_name": title, "artist_name": primary})
+            search_queries.append({"track_name": title})
+
+        for query_params in search_queries:
+            r = requests.get("https://lrclib.net/api/search", params=query_params, headers=HEADERS, timeout=8)
+            if r.status_code == 200:
+                text = _select_lrclib_candidate(r.json(), title, artist, album=album, duration=duration)
+                if text:
+                    return text, False
+    except (requests.RequestException, ValueError, TypeError):
+        return None, False
+
+    return None, False
+
+
+def _fetch_lyrics_ovh(artist, title):
+    if not artist or not title:
+        return None
+
+    title_candidates = [title]
+    base_title = re.sub(r"\s*(\([^)]*\)|\[[^\]]*\])", "", title).strip()
+    if base_title and base_title != title:
+        title_candidates.append(base_title)
+
+    artist_candidates = [artist]
+    primary_artist = _primary_artist(artist)
+    if primary_artist and primary_artist != artist:
+        artist_candidates.append(primary_artist)
+
+    for cand_artist in artist_candidates:
+        for cand_title in title_candidates:
+            url = f"https://api.lyrics.ovh/v1/{quote(cand_artist, safe='')}/{quote(cand_title, safe='')}"
+            try:
+                r = requests.get(url, headers=HEADERS, timeout=8)
+                if r.status_code == 200:
+                    text = normalize_lyrics(r.json().get("lyrics"))
+                    if text:
+                        return text
+                elif r.status_code != 404:
+                    return None
+            except (requests.RequestException, ValueError, TypeError):
+                return None
+
+    return None
+
+
+def fetch_lyrics(track):
+    """Fetch plain lyrics from LRCLIB (primary) with lyrics.ovh fallback."""
+    title = (track.get("title") or "").strip()
+    artist = (track.get("artist") or "").strip()
+    album = (track.get("album") or "").strip()
+    duration = track.get("duration") or 0
+
+    if not title:
+        return None
+
+    lyrics, is_instrumental = _fetch_lrclib_lyrics(title, artist, album=album, duration=duration)
+    if is_instrumental:
+        return None
+    if lyrics:
+        return lyrics
+
+    return _fetch_lyrics_ovh(artist, title)
+
+
+def has_embedded_lyrics(file_path):
+    """Return True if the MP3 or MP4 file already contains non-empty embedded lyrics."""
+    file_str = str(file_path).lower()
+    if file_str.endswith(".mp4") or file_str.endswith(".m4a"):
+        try:
+            mp4 = MP4(file_path)
+            vals = mp4.get("\xa9lyr") or []
+            return any(str(v).strip() for v in vals)
+        except Exception:
+            return False
+
+    try:
+        tags = ID3(file_path)
+        return any(str(getattr(frame, "text", frame)).strip() for frame in tags.getall("USLT"))
+    except Exception:
+        return False
+
+
+def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
+    lyrics = normalize_lyrics(track.get("lyrics"))
+    if not lyrics and embed_lyrics and not has_embedded_lyrics(file_path):
+        console.print("  [info]Fetching lyrics...[/info]")
+        lyrics = fetch_lyrics(track)
+        if lyrics:
+            console.print("  [success]Embedded lyrics found.[/success]")
+        else:
+            console.print("  [dim]Lyrics not found.[/dim]")
+
+    file_str = str(file_path).lower()
     if file_str.endswith(".mp4") or file_str.endswith(".m4a"):
         try:
             audio = MP4(file_path)
         except Exception:
             console.print("[danger]Could not load MP4 tags[/danger]")
             return
-            
+
         if track.get("title"):
             audio["\xa9nam"] = track["title"]
         if track.get("artist"):
             audio["\xa9ART"] = track["artist"]
-        
+
         album_artist = track.get("album_artist", track.get("artist"))
         if album_artist:
             audio["aART"] = album_artist
-            
+
         if track.get("album"):
             audio["\xa9alb"] = track["album"]
         if track.get("genre"):
             audio["\xa9gen"] = track["genre"]
         if track.get("year"):
             audio["\xa9day"] = str(track["year"])
-            
+        if track.get("track_number"):
+            audio["trkn"] = [(int(track["track_number"]), int(track.get("track_count") or 0))]
+        if track.get("disc_number"):
+            audio["disk"] = [(int(track["disc_number"]), int(track.get("disc_count") or 0))]
+        if lyrics:
+            audio["\xa9lyr"] = [lyrics]
+
         if track.get("cover_url"):
             try:
-                img = requests.get(track["cover_url"]).content
+                img = requests.get(track["cover_url"], timeout=20).content
                 covr_fmt = MP4Cover.FORMAT_PNG if track["cover_url"].endswith("png") else MP4Cover.FORMAT_JPEG
                 audio["covr"] = [MP4Cover(img, covr_fmt)]
             except Exception as e:
                 print("Cover art failed:", e)
-                
+
         audio.save()
         return
 
@@ -840,60 +1059,55 @@ def embed_metadata(file_path, track):
     audio.delall("TALB")
     audio.delall("TCON")
     audio.delall("TYER")
+    audio.delall("TRCK")
+    audio.delall("TPOS")
     audio.delall("APIC")
 
-    audio.add(
-        TIT2(
-            encoding=3,
-            text=track["title"]
-        )
-    )
+    title = track.get("title", "")
+    artist = track.get("artist", "")
 
-    audio.add(
-        TPE1(
-            encoding=3,
-            text=track["artist"]
-        )
-    )
+    if title:
+        audio.add(TIT2(encoding=3, text=title))
 
-    audio.add(
-        TPE2(
-            encoding=3,
-            text=track.get(
-                "album_artist",
-                track["artist"]
-            )
-        )
-    )
+    if artist:
+        audio.add(TPE1(encoding=3, text=artist))
+
+    album_artist = track.get("album_artist", artist)
+    if album_artist:
+        audio.add(TPE2(encoding=3, text=album_artist))
 
     if track.get("album"):
-        audio.add(
-            TALB(
-                encoding=3,
-                text=track["album"]
-            )
-        )
+        audio.add(TALB(encoding=3, text=track["album"]))
 
     if track.get("genre"):
-        audio.add(
-            TCON(
-                encoding=3,
-                text=track["genre"]
-            )
-        )
+        audio.add(TCON(encoding=3, text=track["genre"]))
 
     if track.get("year"):
-        audio.add(
-            TYER(
-                encoding=3,
-                text=str(track["year"])
-            )
+        audio.add(TYER(encoding=3, text=str(track["year"])))
+
+    if track.get("track_number"):
+        trck_text = (
+            f"{int(track['track_number'])}/{int(track['track_count'])}"
+            if track.get("track_count")
+            else str(int(track["track_number"]))
         )
+        audio.add(TRCK(encoding=3, text=trck_text))
+
+    if track.get("disc_number"):
+        tpos_text = (
+            f"{int(track['disc_number'])}/{int(track['disc_count'])}"
+            if track.get("disc_count")
+            else str(int(track["disc_number"]))
+        )
+        audio.add(TPOS(encoding=3, text=tpos_text))
+
+    if lyrics:
+        audio.delall("USLT")
+        audio.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
 
     if track.get("cover_url"):
         try:
-            img = requests.get(track["cover_url"]).content
-
+            img = requests.get(track["cover_url"], timeout=20).content
             audio.add(
                 APIC(
                     encoding=3,
@@ -903,13 +1117,12 @@ def embed_metadata(file_path, track):
                     data=img
                 )
             )
-
         except Exception as e:
             print("Cover art failed:", e)
 
     audio.save(file_path)
 
-def download_single_song(query):
+def download_single_song(query, embed_lyrics=EMBED_LYRICS):
     folder = MUSIC_DIR / "Singles"
 
     folder.mkdir(
@@ -933,10 +1146,10 @@ def download_single_song(query):
     mp3 = download_song(track, folder)
 
     if mp3:
-        embed_metadata(mp3, track)
+        embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
         console.print("[success]Finished single download![/success] 🎉")
 
-def download_album(album_name):
+def download_album(album_name, embed_lyrics=EMBED_LYRICS):
     console.print(f"\n[bold magenta]Searching album:[/bold magenta] {album_name}")
 
     url = "https://itunes.apple.com/search"
@@ -947,11 +1160,11 @@ def download_album(album_name):
         "limit": 1
     }
 
-    r = requests.get(url, params=params)
+    r = requests.get(url, params=params, timeout=20)
 
     data = r.json()
 
-    if data["resultCount"] == 0:
+    if data.get("resultCount", 0) == 0 or not data.get("results"):
         print("Album not found")
         return
 
@@ -964,7 +1177,8 @@ def download_album(album_name):
         params={
             "id": collection_id,
             "entity": "song"
-        }
+        },
+        timeout=20
     ).json()
 
     album_title = sanitize(album["collectionName"])
@@ -976,11 +1190,47 @@ def download_album(album_name):
         exist_ok=True
     )
 
-    tracks = lookup["results"][1:]
+    results = lookup.get("results", [])
+    if any(item.get("wrapperType") for item in results):
+        raw_tracks = [
+            item for item in results
+            if item.get("wrapperType") == "track" and item.get("kind", "song") == "song"
+        ]
+    else:
+        raw_tracks = results[1:]
+
+    indexed_tracks = list(enumerate(raw_tracks, start=1))
+    indexed_tracks.sort(
+        key=lambda pair: (
+            int(pair[1].get("discNumber") or 1),
+            int(pair[1].get("trackNumber") or pair[0]),
+            pair[0],
+        )
+    )
+    tracks = [pair[1] for pair in indexed_tracks]
+
+    disc_count = max(
+        [int(t.get("discCount") or 0) for t in tracks]
+        + [int(t.get("discNumber") or 1) for t in tracks],
+        default=1,
+    )
+    per_disc_counts = {}
+    for t in tracks:
+        d = int(t.get("discNumber") or 1)
+        per_disc_counts[d] = max(
+            per_disc_counts.get(d, 0),
+            int(t.get("trackCount") or 0),
+            int(t.get("trackNumber") or 0),
+        )
 
     console.print(f"[success]Tracks found:[/success] {len(tracks)}\n")
 
+    disc_seen = {}
     for idx, t in enumerate(tracks, start=1):
+        disc_num = int(t.get("discNumber") or 1)
+        disc_seen[disc_num] = disc_seen.get(disc_num, 0) + 1
+        track_num = int(t.get("trackNumber") or disc_seen[disc_num])
+        track_count = int(t.get("trackCount") or per_disc_counts.get(disc_num) or disc_seen[disc_num])
 
         cover = (
             t.get("artworkUrl100", "")
@@ -995,18 +1245,35 @@ def download_album(album_name):
             "genre": t.get("primaryGenreName", ""),
             "year": t.get("releaseDate", "")[:4],
             "cover_url": cover,
-            "duration": t.get("trackTimeMillis", 0) / 1000.0
+            "duration": t.get("trackTimeMillis", 0) / 1000.0,
+            "track_number": track_num,
+            "track_count": track_count,
+            "disc_number": disc_num,
+            "disc_count": disc_count,
         }
+
+        file_stem = format_album_filename(
+            track["title"],
+            track_num,
+            track_count=track_count,
+            disc_number=disc_num,
+            disc_count=disc_count,
+        )
+        target_mp3 = folder / f"{sanitize(file_stem)}.mp3"
+        legacy_mp3 = folder / f"{sanitize(track['title'])}.mp3"
+        if legacy_mp3 != target_mp3 and legacy_mp3.exists() and not target_mp3.exists():
+            console.print(f"  [info]Renaming existing track:[/info] {legacy_mp3.name} -> {target_mp3.name}")
+            legacy_mp3.rename(target_mp3)
 
         console.print(
             f"[bold blue][{idx}/{len(tracks)}][/bold blue] "
             f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
         )
 
-        mp3 = download_song(track, folder)
+        mp3 = download_song(track, folder, filename_stem=file_stem)
 
         if mp3:
-            embed_metadata(mp3, track)
+            embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
 
     console.print("\n[success]Album finished![/success] 🎧")
 
@@ -1253,22 +1520,29 @@ def main():
         help="Last.fm Artist Radio for a given artist name"
     )
 
+    parser.add_argument(
+        "--no-lyrics",
+        action="store_true",
+        help="Disable fetching and embedding lyrics"
+    )
+
     args = parser.parse_args()
 
+    should_embed_lyrics = EMBED_LYRICS and not args.no_lyrics
     query = " ".join(args.query).strip()
 
     if args.mode == "song":
         if not query:
             print("Provide song name")
             return
-        download_single_song(query)
+        download_single_song(query, embed_lyrics=should_embed_lyrics)
         return
 
     if args.mode == "album":
         if not query:
             print("Provide album name")
             return
-        download_album(query)
+        download_album(query, embed_lyrics=should_embed_lyrics)
         return
 
     limit = args.limit
@@ -1392,7 +1666,7 @@ def main():
             if not mp3:
                 continue
 
-            embed_metadata(mp3, track)
+            embed_metadata(mp3, track, embed_lyrics=should_embed_lyrics)
 
             print("Finished")
 

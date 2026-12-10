@@ -37,7 +37,8 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 - **Dynamic Track Limits** — Adjust playlist track counts on the fly (e.g. typing `limit 50` in the menu), via CLI (`--limit 50`), or persistently in `config.json`.
 - **Download Single Songs & Full Albums** — Search and download by name or paste an album URL.
 - **Import Playlists from External Sources** — Parse track lists from YouTube, Apple Music, Spotify, and JioSaavn playlist URLs.
-- **Advanced Metadata Embedding** — iTunes-grade ID3/MP4 tags including Title, Artist, Album, Album Artist, Genre, Year, and Cover Art (500x500 or 1000x1000 resolution) using `mutagen`.
+- **Advanced Metadata & Lyrics Embedding** — iTunes-grade ID3/MP4 tags including Title, Artist, Album, Album Artist, Track/Disc Number (`TRCK`/`TPOS`), Genre, Year, Cover Art (500x500 or 1000x1000 resolution), and plain Embedded Lyrics (`USLT` / MP4 `©lyr`) fetched from LRCLIB & lyrics.ovh using `mutagen`.
+- **Preserved Album Ordering** — Album tracks are sorted by disc & track number, tagged with `TRCK`/`TPOS`, and saved with zero-padded filenames (`01 - Track.mp3`, or `1-01 - Track.mp3` for multi-disc releases).
 - **Album Artist Support** — Groups soundtracks and compilations correctly in iPods/iTunes, preventing multi-artist albums (e.g. Bollywood soundtracks) from splitting.
 - **iPod-Friendly Folder Structure** — Each playlist gets its own folder; files are named by track title.
 - **Smart Metadata Priority** — iTunes metadata takes precedence; JioSaavn is used only as a fallback for missing fields.
@@ -58,7 +59,7 @@ Music/
 │   └── ...
 │
 ├── Qala (Soundtrack from the Netflix Film)/
-│   ├── Ghodey Pe Sawaar.mp3
+│   ├── 01 - Ghodey Pe Sawaar.mp3
 │   └── ...
 │
 └── Singles/
@@ -68,8 +69,10 @@ Music/
 All files contain:
 - Title, Artist, Album
 - Album Artist (prevents library splitting)
+- Track & Disc Numbers (for album ordering)
 - Genre, Release Year
 - Embedded Cover Art (500x500 or 1000x1000)
+- Embedded Plain Lyrics (`USLT` / `©lyr`, when available)
 
 ---
 
@@ -128,6 +131,7 @@ Create a `config.json` in the project root:
   "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
   "music_dir": "./Music",
   "playlist_limit": 20,
+  "embed_lyrics": true,
   "bad_words": [
     "slowed",
     "reverb",
@@ -148,6 +152,7 @@ Create a `config.json` in the project root:
 | `lastfm_api_key`     | *(Optional)* Last.fm API key (only used if you have Last.fm Pro for weekly charts) |
 | `music_dir`          | Directory where downloaded music will be saved                 |
 | `playlist_limit`     | Default number of tracks per generated playlist (e.g. 20, 50, 100) |
+| `embed_lyrics`       | *(Optional)* Fetch and embed plain lyrics into tracks (`true` by default) |
 | `bad_words`          | Keywords that filter out unwanted remixes or bootlegs from search results |
 
 The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube results.
@@ -192,7 +197,7 @@ Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit):
 - Type `all` to generate all user Last.fm playlists.
 - Type `limit <N>` (e.g. `limit 50`) right in the menu to update the track count on the fly.
 - You can also set track limit via CLI (`--limit 50`) or permanently in `config.json` (`"playlist_limit": 50`).
-- Unattended CLI flags are also supported: `--recommendations`, `--mix`, `--neighbours`, `--library`, `--obsessions`, `--weekly`, `--artist "The Marías"`.
+- Unattended CLI flags are also supported: `--recommendations`, `--mix`, `--neighbours`, `--library`, `--obsessions`, `--weekly`, `--artist "The Marías"`, `--no-lyrics`.
 
 Each playlist folder is recreated fresh on every sync.
 
@@ -220,7 +225,7 @@ The file is saved to `Music/Singles/`.
 py sync.py album "Qala"
 ```
 
-The album is looked up on the iTunes API, all tracks are downloaded, and the folder is named after the album. Works with:
+The album is looked up on the iTunes API, tracks are sorted by disc and track number, tagged (`TRCK`/`TPOS`), and saved with zero-padded filenames (`01 - Track.mp3`, or `1-01 - Track.mp3` for multi-disc albums). Re-running `album` on an older unnumbered folder automatically renames existing tracks and backfills track numbers and lyrics without re-downloading. Works with:
 - Movie soundtracks
 - Anime OSTs
 - Compilations

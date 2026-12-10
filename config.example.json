@@ -3,6 +3,7 @@
   "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
   "music_dir": "./Music",
   "playlist_limit": 20,
+  "embed_lyrics": true,
   "bad_words": [
     "slowed",
     "reverb",

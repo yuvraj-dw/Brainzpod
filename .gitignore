@@ -222,3 +222,7 @@ Music/
 
 # Local configuration containing credentials
 config.json
+
+# Local tests and design docs
+tests/
+docs/
