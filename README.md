@@ -40,8 +40,9 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 - **Advanced Metadata & Lyrics Embedding** — iTunes-grade ID3/MP4 tags including Title, Artist, Album, Album Artist, Track/Disc Number (`TRCK`/`TPOS`), Genre, Year, Cover Art (500x500 or 1000x1000 resolution), and plain Embedded Lyrics (`USLT` / MP4 `©lyr`) fetched from LRCLIB & lyrics.ovh using `mutagen`.
 - **Preserved Album Ordering** — Album tracks are sorted by disc & track number, tagged with `TRCK`/`TPOS`, and saved with zero-padded filenames (`01 - Track.mp3`, or `1-01 - Track.mp3` for multi-disc releases).
 - **Album Artist Support** — Groups soundtracks and compilations correctly in iPods/iTunes, preventing multi-artist albums (e.g. Bollywood soundtracks) from splitting.
-- **iPod-Friendly Folder Structure** — Each playlist gets its own folder; files are named by track title.
-- **Smart Metadata Priority** — iTunes metadata takes precedence; JioSaavn is used only as a fallback for missing fields.
+- **One Copy Per Recording** — All downloads land in a canonical `Library/`; playlists are manifests, not file copies.
+- **Smart Metadata Priority** — Spotify (640px art) → JioSaavn → Last.fm → iTunes, so regional releases and missing iTunes entries still get full metadata.
+- **iTunes Dedupe** — A Windows COM importer adds only missing tracks, builds playlists, and removes duplicate library entries (and their files) idempotently.
 - **No Streaming Subscriptions Required** — Uses freely available public sources.
 
 ---
@@ -50,29 +51,26 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 
 ```
 Music/
-├── Recommendations/
-│   ├── Slow Dancing in the Dark.mp3
-│   └── ...
-│
-├── Mix/
-│   ├── Can't Help Falling in Love.mp3
-│   └── ...
-│
-├── Qala (Soundtrack from the Netflix Film)/
-│   ├── 01 - Ghodey Pe Sawaar.mp3
-│   └── ...
-│
-└── Singles/
-    └── Aruarian Dance.mp3
+├── Library/
+│   ├── Bad Bunny/
+│   │   └── Yonaguni/
+│   │       └── 01 - Yonaguni.mp3
+│   └── Muse/
+│       └── Black Holes and Revelations/
+│           ├── 01 - Take a Bow.mp3
+│           └── 02 - Starlight.mp3
+├── Playlists/
+│   ├── Mix.json
+│   └── Weekly.json
+└── Manifest/
+    └── library.json
 ```
 
-All files contain:
-- Title, Artist, Album
-- Album Artist (prevents library splitting)
-- Track & Disc Numbers (for album ordering)
-- Genre, Release Year
-- Embedded Cover Art (500x500 or 1000x1000)
-- Embedded Plain Lyrics (`USLT` / `©lyr`, when available)
+Every recording exists exactly once under `Library/`. Playlists are JSON lists of
+library keys in `Playlists/`, and `Manifest/library.json` maps each key to its
+file, metadata, and iTunes track id. Downloading the same song from a playlist, a
+single, and an album therefore never creates a second copy or a second iTunes
+entry.
 
 ---
 
@@ -153,6 +151,9 @@ Create a `config.json` in the project root:
 | `music_dir`          | Directory where downloaded music will be saved                 |
 | `playlist_limit`     | Default number of tracks per generated playlist (e.g. 20, 50, 100) |
 | `embed_lyrics`       | *(Optional)* Fetch and embed plain lyrics into tracks (`true` by default) |
+| `spotify_client_id`  | *(Optional)* Spotify app client id — improves metadata/artwork coverage |
+| `spotify_client_secret` | *(Optional)* Spotify app secret |
+| `auto_import_itunes` | *(Optional)* Run the iTunes importer after every download (`true` by default; Windows) |
 | `bad_words`          | Keywords that filter out unwanted remixes or bootlegs from search results |
 
 The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube results.
@@ -199,7 +200,7 @@ Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit):
 - You can also set track limit via CLI (`--limit 50`) or permanently in `config.json` (`"playlist_limit": 50`).
 - Unattended CLI flags are also supported: `--recommendations`, `--mix`, `--neighbours`, `--library`, `--obsessions`, `--weekly`, `--artist "The Marías"`, `--no-lyrics`.
 
-Each playlist folder is recreated fresh on every sync.
+Playlists are rebuilt as manifests on every sync; files are reused from `Library/`, so a track shared by several playlists is downloaded and imported once.
 
 ---
 
@@ -262,7 +263,7 @@ Downloads all tracks from an external playlist URL. Supported sources are detect
 ```
 Last.fm / ListenBrainz / CLI Input
         ↓
-Metadata Enrichment (iTunes API)
+Metadata Enrichment (Spotify → JioSaavn → Last.fm → iTunes)
         ↓
 Primary Source: JioSaavn Search (Strict Artist + Title + Duration Matching)
         ↓
@@ -270,14 +271,18 @@ Fallback Source: yt-dlp (YouTube Search)
         ↓
 Album Art & ID3/MP4 Metadata Embedding (mutagen)
         ↓
-iPod-ready Local Library
+Canonical Library + playlist manifests
+        ↓
+iTunes COM import (add missing, dedupe) → iPod sync
 ```
 
 Metadata and cover art are fetched from:
-- Apple Music / iTunes APIs (primary)
-- JioSaavn Metadata (fallback)
+- Spotify Web API (primary)
+- JioSaavn (verified match + regional metadata)
+- Last.fm (genre and last-resort artwork)
+- Apple Music / iTunes (final fallback)
 
-JioSaavn and YouTube are used solely as audio delivery systems. All metadata is independently sourced from iTunes.
+JioSaavn and YouTube remain the audio delivery systems.
 
 ### Download Priority
 
@@ -301,6 +306,36 @@ BrainzPod is for people who still enjoy:
 - retro music players
 - open music ecosystems
 - syncing music like it's 2007 but with modern metadata sorcery
+
+---
+
+## Canonical Library & iTunes
+
+One-time migration after upgrading (moves the old per-playlist folders into
+`Library/`, writes playlist manifests, and deletes duplicate files):
+
+```bash
+py sync.py migrate --dry-run   # preview
+py sync.py migrate             # apply
+```
+
+Keep iTunes in sync (idempotent — safe to run any number of times):
+
+```bash
+py sync.py import              # add missing tracks, build All Music + playlists, merge duplicates
+py sync.py import --dry-run    # report only
+```
+
+Automation:
+- Every `song`, `album`, and playlist run automatically imports and dedupes when it finishes. Disable per run with `--no-import`.
+- Run `py sync.py watch` at login (Windows Task Scheduler) to adopt files dropped into `Music/` and dedupe every 5 minutes (default `--interval 300`).
+
+iPod: in iTunes, choose **Sync only selected playlists** and tick `All Music` plus
+the generated playlists. A duplicate that still sneaks into iTunes is therefore
+never synced to the device, and the next `import` removes it.
+
+The importer uses the Windows iTunes COM interface and needs `pywin32`
+(already listed in `requirements.txt` for Windows).
 
 ---
 

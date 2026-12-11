@@ -3,6 +3,7 @@ import json
 import html
 import time
 import shutil
+import hashlib
 import base64
 import unicodedata
 import requests
@@ -38,22 +39,49 @@ from mutagen.id3 import (
     TPOS,
     USLT,
     APIC,
+    TXXX,
 )
 from mutagen.mp4 import MP4, MP4Cover
+from mutagen.mp3 import MP3
 import base64
 from pyDes import des, ECB, PAD_PKCS5
 
 
-with open("config.json") as f:
+with open(Path(__file__).resolve().parent / "config.json", encoding="utf-8") as f:
     CONFIG = json.load(f)
 
 LB_USER = CONFIG.get("listenbrainz_user", "")
 LASTFM_API_KEY = CONFIG.get("lastfm_api_key", "")
 LASTFM_USER = CONFIG.get("lastfm_user", "")
+SPOTIFY_CLIENT_ID = CONFIG.get("spotify_client_id", "")
+SPOTIFY_CLIENT_SECRET = CONFIG.get("spotify_client_secret", "")
 MUSIC_DIR = Path(CONFIG["music_dir"])
+if not MUSIC_DIR.is_absolute():
+    MUSIC_DIR = (Path(__file__).resolve().parent / MUSIC_DIR).resolve()
 BAD_WORDS = [x.lower() for x in CONFIG["bad_words"]]
+
+# Alternate recordings keep the same title/artist, so artist+title matching
+# alone still lets them through. Always reject these markers; config can add
+# more bad words but cannot switch these off.
+# ponytail: title-marker heuristic. Ceiling: a genuine title containing one of
+# these words — handled by allowing markers present in the requested title.
+# Upgrade path: rank results by a popularity/metadata source instead of titles.
+BUILTIN_BAD_WORDS = [
+    "instrumental", "karaoke", "cover", "covers", "tribute", "made famous by",
+    "in the style of", "backing track", "nightcore", "lullaby", "ringtone",
+    "8d", "acoustic", "remix", "reprise", "demo",
+]
+BAD_WORDS += [w for w in BUILTIN_BAD_WORDS if w not in BAD_WORDS]
+
+# Albums that are reissues/compilations. They are valid copies of the track but
+# carry the wrong album/year, so rank them below the original release.
+COMPILATION_MARKERS = (
+    "greatest hits", "best of", "compilation", "8-tracks", "essential",
+    "hits", "now that's",
+)
 DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
 EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
+AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
 
 HEADERS = {
     "User-Agent": "BrainzPod/1.0",
@@ -527,22 +555,256 @@ def get_jiosaavn_tracks(url):
     return playlist_title, tracks
 
 
+def fetch_lastfm_track_info(artist, title):
+    """Album/duration/genre/art from Last.fm; used to fill iTunes gaps."""
+    if not (artist and title and LASTFM_API_KEY):
+        return {}
+    try:
+        r = requests.get(
+            "https://ws.audioscrobbler.com/2.0/",
+            params={
+                "method": "track.getInfo",
+                "api_key": LASTFM_API_KEY,
+                "artist": artist,
+                "track": title,
+                "format": "json",
+            },
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return {}
+        data = r.json().get("track") or {}
+    except Exception:
+        return {}
+
+    info = {}
+    album = data.get("album") or {}
+    if album.get("title"):
+        info["album"] = album["title"]
+    duration = int(data.get("duration") or 0)
+    if duration:
+        info["duration"] = duration / 1000.0
+    image = ""
+    for img in album.get("image") or []:
+        if img.get("#text"):
+            image = img["#text"]
+    if image:
+        info["cover_url"] = image
+    tags = (data.get("toptags") or {}).get("tag") or []
+    if tags and tags[0].get("name"):
+        info["genre"] = tags[0]["name"]
+    return info
+
+
+def _fill_missing_metadata(track):
+    """Last.fm fallback for whatever the primary source didn't provide."""
+    if track.get("album") and track.get("duration") and track.get("genre"):
+        return track
+    info = fetch_lastfm_track_info(
+        (track.get("artist") or "").strip(),
+        (track.get("title") or "").strip(),
+    )
+    if info.get("album") and not track.get("album"):
+        track["album"] = info["album"]
+    if info.get("duration") and not track.get("duration"):
+        track["duration"] = info["duration"]
+    if info.get("genre") and not track.get("genre"):
+        track["genre"] = info["genre"]
+    if info.get("cover_url") and not track.get("cover_url"):
+        # Lower priority than JioSaavn/iTunes art; embed_metadata falls back to it.
+        track["cover_url_fallback"] = info["cover_url"]
+    return track
+
+
+def _jiosaavn_metadata(track):
+    """The verified JioSaavn match for this track, if there is one."""
+    artist = (track.get("artist") or "").strip()
+    title = (track.get("title") or "").strip()
+    if not (artist and title):
+        return None
+    match = search_jiosaavn(
+        f"{title} {artist}".strip(),
+        expected_artist=artist,
+        expected_title=title,
+        expected_duration=track.get("duration", 0) or 0,
+    )
+    if match and match.get("encrypted_media_url"):
+        return match
+    return None
+
+
+SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+SPOTIFY_API_URL = "https://api.spotify.com/v1"
+_spotify_token = {"value": "", "expires_at": 0.0}
+
+
+def _spotify_access_token():
+    if not (SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET):
+        return ""
+    now = time.time()
+    if _spotify_token["value"] and now < _spotify_token["expires_at"]:
+        return _spotify_token["value"]
+    try:
+        r = requests.post(
+            SPOTIFY_TOKEN_URL,
+            data={"grant_type": "client_credentials"},
+            auth=(SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET),
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return ""
+        data = r.json()
+    except Exception:
+        return ""
+    token = data.get("access_token") or ""
+    if not token:
+        return ""
+    # Renew a minute early so a long album run doesn't hit a 401.
+    _spotify_token["value"] = token
+    _spotify_token["expires_at"] = now + int(data.get("expires_in") or 3600) - 60
+    return token
+
+
+def fetch_spotify_metadata(artist, title):
+    """Spotify track metadata (album, year, duration, 640px art), or {}."""
+    if not (artist or title):
+        return {}
+    token = _spotify_access_token()
+    if not token:
+        return {}
+
+    query = f"{artist} {title}".strip() if artist else title
+    headers = {"Authorization": f"Bearer {token}"}
+    for market in ("IN", "US"):
+        try:
+            r = requests.get(
+                f"{SPOTIFY_API_URL}/search",
+                params={"q": query, "type": "track", "limit": 20, "market": market},
+                headers=headers,
+                timeout=20,
+            )
+            if r.status_code == 401:
+                _spotify_token["value"] = ""
+                _spotify_token["expires_at"] = 0.0
+                continue
+            if r.status_code != 200:
+                continue
+            items = (r.json().get("tracks") or {}).get("items") or []
+        except Exception:
+            continue
+
+        best, best_score = None, None
+        for item in items:
+            name = item.get("name") or ""
+            item_artist = ", ".join(a.get("name", "") for a in item.get("artists", []))
+            album = item.get("album") or {}
+            if artist and not artists_match(artist, item_artist):
+                continue
+            if title and not titles_match(title, name):
+                continue
+            if is_bad_result(name, title) or is_bad_result(album.get("name", ""), title):
+                continue
+            # Popularity breaks ties between the original and covers/remasters.
+            score = item.get("popularity") or 0
+            if best_score is None or score > best_score:
+                best, best_score = item, score
+        if not best:
+            continue
+
+        album = best.get("album") or {}
+        images = album.get("images") or []
+        return {
+            "id": best.get("id") or "",
+            "title": best.get("name") or title,
+            "artist": ", ".join(a.get("name", "") for a in best.get("artists", [])),
+            "album": album.get("name") or "",
+            "year": (album.get("release_date") or "")[:4],
+            "duration": (best.get("duration_ms") or 0) / 1000.0,
+            "cover_url": images[0].get("url") if images else "",
+            "track_number": best.get("track_number"),
+            "track_count": album.get("total_tracks"),
+            "disc_number": best.get("disc_number"),
+        }
+    return {}
+
+
 def enrich_metadata(track):
+    # Spotify has the cleanest album/art data, so it leads when keys are set.
+    # JioSaavn still resolves the audio and supplies its verified match.
+    spotify = fetch_spotify_metadata(
+        (track.get("artist") or "").strip(),
+        (track.get("title") or "").strip(),
+    )
+    if spotify.get("duration"):
+        # A known duration makes the JioSaavn verification stricter.
+        track["duration"] = spotify["duration"]
+
+    saavn = _jiosaavn_metadata(track)
+    if saavn:
+        track["_saavn"] = saavn
+
+    if spotify:
+        if spotify.get("id"):
+            track["_spotify_id"] = spotify["id"]
+        for key in (
+            "title", "artist", "album", "year", "cover_url",
+            "track_number", "track_count", "disc_number",
+        ):
+            if spotify.get(key):
+                track[key] = spotify[key]
+        return _fill_missing_metadata(track)
+
+    if saavn:
+        title = html.unescape(saavn.get("song") or "").strip()
+        artist = html.unescape(saavn.get("primary_artists") or "").strip()
+        album = html.unescape(saavn.get("album") or "").strip()
+        year = str(saavn.get("year") or "").strip()
+        duration = int(saavn.get("duration") or 0)
+        image = saavn.get("image") or ""
+        if title:
+            track["title"] = title
+        if artist:
+            track["artist"] = artist
+        if album:
+            track["album"] = album
+        if year:
+            track["year"] = year[:4]
+        if duration:
+            track["duration"] = float(duration)
+        if image:
+            track["cover_url"] = re.sub(r"\d+x\d+", "500x500", image)
+        return _fill_missing_metadata(track)
+
     query = f"{track['title']} {track['artist']}".strip()
 
     url = "https://itunes.apple.com/search"
 
-    params = {
-        "term": query,
-        "entity": "song",
-        "limit": 5
-    }
+    # The US storefront misses a lot of Indian releases, and the IN storefront
+    # has the same global catalogue, so try both (IN first) and de-duplicate.
+    results = []
+    seen = set()
+    for country in ("IN", "US"):
+        params = {
+            "term": query,
+            "entity": "song",
+            "limit": 15,
+            "country": country,
+        }
+        try:
+            r = requests.get(url, params=params, timeout=20)
+            for cand in r.json().get("results", []):
+                key = (
+                    cand.get("trackName"),
+                    cand.get("artistName"),
+                    cand.get("collectionName"),
+                )
+                if key not in seen:
+                    seen.add(key)
+                    results.append(cand)
+        except Exception:
+            continue
 
     try:
-        r = requests.get(url, params=params, timeout=20)
-        data = r.json()
-
-        results = data.get("results", [])
         if results:
             item = None
             expected_artist = track.get("artist", "").strip()
@@ -551,13 +813,22 @@ def enrich_metadata(track):
             if expected_artist:
                 for cand in results:
                     if (
-                        artists_match(expected_artist, cand.get("artistName", ""))
+                        not is_bad_result(cand.get("trackName", ""), expected_title)
+                        and not is_bad_result(cand.get("collectionName", ""), expected_title)
+                        and artists_match(expected_artist, cand.get("artistName", ""))
                         and titles_match(expected_title, cand.get("trackName", ""))
                     ):
                         item = cand
                         break
             else:
-                item = results[0]
+                item = next(
+                    (
+                        cand for cand in results
+                        if not is_bad_result(cand.get("trackName", ""), expected_title)
+                        and not is_bad_result(cand.get("collectionName", ""), expected_title)
+                    ),
+                    None,
+                )
 
             if item:
                 track["title"] = item.get("trackName", track.get("title"))
@@ -587,17 +858,20 @@ def enrich_metadata(track):
     except Exception as e:
         print("Metadata fetch failed:", e)
 
-    return track
+    return _fill_missing_metadata(track)
 
 
-def is_bad_result(text):
-    text = text.lower()
-
-    for word in BAD_WORDS:
-        if word in text:
-            return True
-
-    return False
+def is_bad_result(text, expected=""):
+    # Whole-word match so "live" doesn't reject "Deliver" and "cover" doesn't
+    # reject "Undercover". A word that is part of the requested title (e.g.
+    # "Live Forever") is allowed — otherwise the filter would reject the song
+    # the user actually asked for.
+    normalized = f" {clean_str(text)} "
+    allowed = f" {clean_str(expected)} "
+    return any(
+        f" {clean_str(word)} " in normalized and f" {clean_str(word)} " not in allowed
+        for word in BAD_WORDS
+    )
 
 
 def clean_str(s):
@@ -663,10 +937,13 @@ def search_jiosaavn(query, expected_artist="", expected_title="", expected_durat
                 song = html.unescape(item.get("song", ""))
                 primary = html.unescape(item.get("primary_artists", ""))
                 singers = html.unescape(item.get("singers", ""))
-                music = html.unescape(item.get("music", "") or "")
-                all_artists = f"{primary} {singers} {music}"
+                album = html.unescape(item.get("album", "") or "")
+                # `music` is the composer/composer credit — treating it as a
+                # performer lets cover bands through ("Creep" by a karaoke act
+                # credits Radiohead as composer).
+                all_artists = f"{primary} {singers}"
 
-                if is_bad_result(song) or is_bad_result(item.get("album", "")):
+                if is_bad_result(song, expected_title) or is_bad_result(album, expected_title):
                     continue
                 if expected_title and not titles_match(expected_title, song):
                     continue
@@ -681,6 +958,13 @@ def search_jiosaavn(query, expected_artist="", expected_title="", expected_durat
                 score = 100 - dur_diff
                 if item.get("320kbps") == "true":
                     score += 5
+                album_n = album.lower()
+                if any(marker in album_n for marker in COMPILATION_MARKERS):
+                    score -= 10
+                # Barely-there tie-breaker: the earlier release is the original.
+                year = int(item.get("year", 0) or 0)
+                if year:
+                    score -= year / 1000
                 candidates.append((score, item))
 
             if candidates:
@@ -699,42 +983,309 @@ def get_dec_url(enc_url):
     return dec_url
 
 
-def download_song(track, outdir, filename_stem=None):
+# ---------------------------------------------------------------------------
+# Canonical library + playlist manifests
+# ---------------------------------------------------------------------------
+# One file per recording. Playlists are JSON lists of library keys, so adding
+# the same song to several playlists never copies or re-imports it.
+def library_dir():
+    return MUSIC_DIR / "Library"
+
+
+def playlists_dir():
+    return MUSIC_DIR / "Playlists"
+
+
+def manifest_path():
+    return MUSIC_DIR / "Manifest" / "library.json"
+
+
+def _atomic_json_write(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    tmp.replace(path)
+
+
+def load_library():
+    try:
+        with open(manifest_path(), encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    data.setdefault("version", 1)
+    data.setdefault("tracks", {})
+    return data
+
+
+def save_library(data):
+    _atomic_json_write(manifest_path(), data)
+
+
+def playlist_path(name):
+    return playlists_dir() / f"{sanitize(name)}.json"
+
+
+def save_playlist(name, keys):
+    _atomic_json_write(
+        playlist_path(name),
+        {"name": name, "tracks": list(dict.fromkeys(keys))},
+    )
+
+
+def load_playlists():
+    out = {}
+    for path in playlists_dir().glob("*.json"):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            out[data.get("name") or path.stem] = data.get("tracks", [])
+        except Exception:
+            continue
+    return out
+
+
+def track_key(track):
+    spotify_id = track.get("_spotify_id")
+    if spotify_id:
+        return f"spotify:{spotify_id}"
+    artist = clean_str(track.get("artist") or "")
+    title = clean_str(track.get("title") or "")
+    duration = int(round(float(track.get("duration") or 0)))
+    return f"text:{artist}|{title}|{duration}"
+
+
+def _first_text(value):
+    if isinstance(value, (list, tuple)):
+        return str(value[0]) if value else ""
+    return str(value or "")
+
+
+def _first_int(value):
+    try:
+        return int(str(value).split("/")[0])
+    except Exception:
+        return 0
+
+
+def read_track_tags(path):
+    """Tags needed by the migration; {} for an unreadable file."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix == ".mp3":
+            audio = ID3(path)
+            key = None
+            for frame in audio.getall("TXXX"):
+                if frame.desc == "BRAINZPOD_KEY" and frame.text:
+                    key = str(frame.text[0])
+            return {
+                "title": str(audio.get("TIT2") or ""),
+                "artist": str(audio.get("TPE1") or ""),
+                "album": str(audio.get("TALB") or ""),
+                "album_artist": str(audio.get("TPE2") or ""),
+                "track_number": _first_int(audio.get("TRCK")),
+                "duration": float(MP3(path).info.length or 0),
+                "key": key,
+            }
+        if suffix in (".m4a", ".mp4"):
+            audio = MP4(path)
+            key = None
+            values = audio.get("----:com.apple.iTunes:BRAINZPOD_KEY")
+            if values:
+                key = values[0].decode("utf-8", "ignore")
+            trkn = audio.get("trkn") or []
+            return {
+                "title": _first_text(audio.get("\xa9nam")),
+                "artist": _first_text(audio.get("\xa9ART")),
+                "album": _first_text(audio.get("\xa9alb")),
+                "album_artist": _first_text(audio.get("aART")),
+                "track_number": trkn[0][0] if trkn else 0,
+                "duration": float(audio.info.length or 0),
+                "key": key,
+            }
+    except Exception:
+        return {}
+    return {}
+
+
+def _fuzzy_same(left, right):
+    if clean_str(left.get("title")) != clean_str(right.get("title")):
+        return False
+    if clean_str(left.get("artist")) != clean_str(right.get("artist")):
+        return False
+    ld = float(left.get("duration") or 0)
+    rd = float(right.get("duration") or 0)
+    return not (ld and rd) or abs(ld - rd) <= 3
+
+
+def find_library_track(track):
+    """Path of an existing canonical file for this recording, if any."""
+    manifest = load_library()
+    key = track.get("_key") or track_key(track)
+    record = manifest["tracks"].get(key)
+    if record:
+        path = MUSIC_DIR / record["path"]
+        if path.exists():
+            return path
+    for record in manifest["tracks"].values():
+        if _fuzzy_same(track, record):
+            path = MUSIC_DIR / record["path"]
+            if path.exists():
+                return path
+    return None
+
+
+def _collision_name(dest, key):
+    suffix = hashlib.sha1(key.encode("utf-8")).hexdigest()[:6]
+    return dest.with_name(f"{dest.stem} [{suffix}]{dest.suffix}")
+
+
+def library_destination(track, filename_stem=None):
+    artist = sanitize(track.get("artist") or "Unknown Artist").strip() or "Unknown Artist"
+    album = sanitize(track.get("album") or "").strip()
+    track_number = int(track.get("track_number") or 0)
+    if album and (filename_stem or track_number):
+        album_artist = sanitize(track.get("album_artist") or artist).strip() or artist
+        base = library_dir() / album_artist / album
+        stem = sanitize(filename_stem or f"{track_number:02d} - {track.get('title')}")
+    else:
+        base = library_dir() / artist
+        stem = sanitize(track.get("title") or "Untitled")
+    dest = base / f"{stem}.mp3"
+
+    key = track.get("_key") or track_key(track)
+    manifest = load_library()
+    record = manifest["tracks"].get(key)
+    canonical = (MUSIC_DIR / record["path"]).resolve() if record else None
+    if dest.exists() and (canonical is None or dest.resolve() != canonical):
+        tags = read_track_tags(dest)
+        if tags and _key_from_tags(tags) != key:
+            dest = _collision_name(dest, key)
+    return dest
+
+
+def _key_from_tags(tags):
+    return tags.get("key") or track_key(tags)
+
+
+def _remap_playlist_key(old_key, new_key):
+    for name, keys in load_playlists().items():
+        if old_key in keys:
+            save_playlist(name, [new_key if k == old_key else k for k in keys])
+
+
+def register_track(track, path):
+    manifest = load_library()
+    key = track.get("_key") or track_key(track)
+    track["_key"] = key
+    try:
+        rel = str(path.relative_to(MUSIC_DIR))
+    except ValueError:
+        rel = str(path)
+
+    # Keep exactly one manifest record per file/recording: a track first seen
+    # under a text key and later resolved to a Spotify id must not exist twice.
+    for other_key, other in list(manifest["tracks"].items()):
+        if other_key == key:
+            continue
+        try:
+            same_path = (MUSIC_DIR / other["path"]).resolve() == path.resolve()
+        except Exception:
+            same_path = False
+        if same_path or _fuzzy_same(track, other):
+            del manifest["tracks"][other_key]
+            _remap_playlist_key(other_key, key)
+
+    previous = manifest["tracks"].get(key) or {}
+    manifest["tracks"][key] = {
+        "path": rel,
+        "title": track.get("title") or "",
+        "artist": track.get("artist") or "",
+        "album": track.get("album") or "",
+        "duration": float(track.get("duration") or 0),
+        "itunes_persistent_id": previous.get("itunes_persistent_id", ""),
+    }
+    save_library(manifest)
+    return key
+
+
+def add_to_playlist(name, key):
+    keys = load_playlists().get(name, [])
+    if key not in keys:
+        keys.append(key)
+    save_playlist(name, keys)
+
+
+def download_song(track, outdir=None, filename_stem=None, playlist=None):
     artist = track.get("artist", "").strip()
     title = track.get("title", "").strip()
     expected_duration = track.get("duration", 0) or 0
+    track["_key"] = track.get("_key") or track_key(track)
 
-    safe_name = sanitize(filename_stem) if filename_stem else sanitize(title)
-    final_mp3 = outdir / f"{safe_name}.mp3"
+    def _done(path):
+        register_track(track, path)
+        if playlist:
+            add_to_playlist(playlist, track["_key"])
+        return path
 
+    existing = find_library_track(track)
+    if existing:
+        console.print(f"  [dim]Already in library:[/dim] {existing.name}")
+        return _done(existing)
+
+    final_mp3 = library_destination(track, filename_stem)
+    final_mp3.parent.mkdir(parents=True, exist_ok=True)
     if final_mp3.exists():
-        console.print(f"  [dim]Skipping existing:[/dim] {safe_name}")
-        return final_mp3
+        tags = read_track_tags(final_mp3)
+        if tags and _fuzzy_same(track, tags):
+            console.print(f"  [dim]Adopting existing file:[/dim] {final_mp3.name}")
+            return _done(final_mp3)
+        final_mp3 = _collision_name(final_mp3, track["_key"])
+        final_mp3.parent.mkdir(parents=True, exist_ok=True)
 
-    # 1. Search JioSaavn with title + artist first
-    saavn_query = f"{title} {artist}".strip() if artist else title
-    console.print(f"  [info]Searching JioSaavn:[/info] {saavn_query}")
-    saavn_result = search_jiosaavn(
-        saavn_query,
-        expected_artist=artist,
-        expected_title=title,
-        expected_duration=expected_duration
-    )
-
-    # 2. Fallback search on JioSaavn with just title, but strictly verifying artist
-    if not saavn_result and artist:
+    # 1. Reuse the match enrich_metadata already verified, else search JioSaavn.
+    saavn_result = track.get("_saavn")
+    if not (saavn_result and saavn_result.get("encrypted_media_url")):
+        saavn_result = None
+        saavn_query = f"{title} {artist}".strip() if artist else title
+        console.print(f"  [info]Searching JioSaavn:[/info] {saavn_query}")
         saavn_result = search_jiosaavn(
-            title,
+            saavn_query,
             expected_artist=artist,
             expected_title=title,
             expected_duration=expected_duration
         )
+
+        # 2. Fallback search on JioSaavn with just title, but strictly verifying artist
+        if not saavn_result and artist:
+            saavn_result = search_jiosaavn(
+                title,
+                expected_artist=artist,
+                expected_title=title,
+                expected_duration=expected_duration
+            )
 
     # If verified track found on JioSaavn
     if saavn_result and "encrypted_media_url" in saavn_result:
         matched_artist = html.unescape(saavn_result.get("primary_artists", ""))
         matched_song = html.unescape(saavn_result.get("song", ""))
         console.print(f"  [success]JioSaavn verified match:[/success] {matched_artist} - {matched_song}")
+
+        # JioSaavn ships its own cover; use it when iTunes had no match, so the
+        # MP3 never ends up without artwork.
+        if not track.get("cover_url"):
+            image = saavn_result.get("image") or ""
+            if image:
+                track["cover_url"] = re.sub(r"\d+x\d+", "500x500", image)
+
+        # iTunes is missing some regional releases entirely (e.g. Bad Bunny's
+        # "Yonaguni" in the IN store); the verified JioSaavn match still knows
+        # the album.
+        if not track.get("album"):
+            album = html.unescape(saavn_result.get("album") or "").strip()
+            if album:
+                track["album"] = album
 
         try:
             console.print("  [info]Downloading from JioSaavn...[/info]")
@@ -760,7 +1311,7 @@ def download_song(track, outdir, filename_stem=None):
             )
 
             if result.returncode == 0 and final_mp3.exists():
-                return final_mp3
+                return _done(final_mp3)
             else:
                 console.print("  [warning]JioSaavn download failed, falling back to yt-dlp[/warning]")
         except Exception as e:
@@ -771,6 +1322,16 @@ def download_song(track, outdir, filename_stem=None):
             console.print("  [warning]No matching artist/track found on JioSaavn. Falling back to yt-dlp.[/warning]")
 
     # 3. Fallback to yt-dlp (YouTube)
+    blocked = [
+        marker for marker in (
+            "instrumental", "karaoke", "cover", "tribute", "made famous",
+            "nightcore", "slowed", "reverb", "sped up", "speed up", "8d",
+            "bass boosted", "acoustic", "live", "demo", "remix",
+        )
+        if marker not in (title or "").lower()
+    ]
+    match_filter = "title !~= (?i)(" + "|".join(blocked) + ")" if blocked else None
+
     def _run_ytdlp_audio(target):
         cmd = [
             sys.executable,
@@ -786,8 +1347,18 @@ def download_song(track, outdir, filename_stem=None):
             "bestaudio/best",
             "--no-playlist",
             "--no-update",
+            # Search several results and skip karaoke/instrumental/cover/
+            # slowed re-uploads instead of blindly taking the first hit.
+            *(["--match-filter", match_filter] if match_filter else []),
+            "--max-downloads",
+            "1",
+            # Save the video thumbnail next to the MP3; embed_metadata picks it
+            # up when iTunes/JioSaavn gave us no cover.
+            "--write-thumbnail",
+            "--convert-thumbnails",
+            "jpg",
             "--output",
-            str(outdir / f"{safe_name.replace('%', '%%')}.%(ext)s"),
+            str(final_mp3.parent / f"{final_mp3.stem.replace('%', '%%')}.%(ext)s"),
         ]
         return subprocess.run(
             cmd,
@@ -800,15 +1371,19 @@ def download_song(track, outdir, filename_stem=None):
     yt_query = f"{title} {artist} official audio" if (artist and artist.lower() not in title.lower()) else f"{title} official audio"
     console.print(f"  [info]Searching YouTube:[/info] {yt_query}")
 
-    result = _run_ytdlp_audio(f"ytsearch1:{yt_query}")
-    if result.returncode == 0 and final_mp3.exists():
-        return final_mp3
+    result = _run_ytdlp_audio(f"ytsearch10:{yt_query}")
+    # --max-downloads exits 101 by design once the first match is saved, so the
+    # produced MP3 (not the exit code) is the success signal.
+    if final_mp3.exists():
+        _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
+        return _done(final_mp3)
 
     if track.get("youtube_url"):
         console.print(f"  [warning]YouTube search failed, trying Last.fm playlink:[/warning] {track['youtube_url']}")
         result = _run_ytdlp_audio(track["youtube_url"])
-        if result.returncode == 0 and final_mp3.exists():
-            return final_mp3
+        if final_mp3.exists():
+            _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
+            return _done(final_mp3)
 
     if result.returncode != 0:
         print("yt-dlp failed")
@@ -817,6 +1392,18 @@ def download_song(track, outdir, filename_stem=None):
 
     print("MP3 not found after download")
     return None
+
+
+def _attach_ytdlp_thumbnail(track, outdir, safe_name):
+    """Use the thumbnail yt-dlp just wrote if we have no cover URL yet."""
+    thumb = outdir / f"{safe_name}.jpg"
+    if not thumb.exists() or thumb.stat().st_size == 0:
+        return
+    if track.get("cover_url") or track.get("cover_url_fallback"):
+        # iTunes/JioSaavn/Last.fm already supplied artwork; don't leave the JPEG around.
+        thumb.unlink(missing_ok=True)
+        return
+    track["cover_url"] = str(thumb)
 
 
 _LRC_META_RE = re.compile(r"^\[(?:ar|ti|al|au|by|length|re|ve|offset):.*\]$", re.IGNORECASE)
@@ -997,7 +1584,25 @@ def has_embedded_lyrics(file_path):
         return False
 
 
+def _read_cover(url_or_path):
+    """Bytes from an artwork URL, or from a local file yt-dlp wrote.
+
+    A local file is removed once read so the music folder isn't left with a
+    stray .jpg next to the MP3.
+    """
+    value = str(url_or_path)
+    if value.startswith(("http://", "https://")):
+        resp = requests.get(value, timeout=20)
+        resp.raise_for_status()
+        return resp.content
+    path = Path(value)
+    data = path.read_bytes()
+    path.unlink(missing_ok=True)
+    return data
+
+
 def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
+    cover_url = track.get("cover_url") or track.get("cover_url_fallback")
     lyrics = normalize_lyrics(track.get("lyrics"))
     if not lyrics and embed_lyrics and not has_embedded_lyrics(file_path):
         console.print("  [info]Fetching lyrics...[/info]")
@@ -1037,10 +1642,13 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
         if lyrics:
             audio["\xa9lyr"] = [lyrics]
 
-        if track.get("cover_url"):
+        key_value = track.get("_key") or track_key(track)
+        audio["----:com.apple.iTunes:BRAINZPOD_KEY"] = [key_value.encode("utf-8")]
+
+        if cover_url:
             try:
-                img = requests.get(track["cover_url"], timeout=20).content
-                covr_fmt = MP4Cover.FORMAT_PNG if track["cover_url"].endswith("png") else MP4Cover.FORMAT_JPEG
+                img = _read_cover(cover_url)
+                covr_fmt = MP4Cover.FORMAT_PNG if str(cover_url).lower().endswith(".png") else MP4Cover.FORMAT_JPEG
                 audio["covr"] = [MP4Cover(img, covr_fmt)]
             except Exception as e:
                 print("Cover art failed:", e)
@@ -1061,7 +1669,6 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
     audio.delall("TYER")
     audio.delall("TRCK")
     audio.delall("TPOS")
-    audio.delall("APIC")
 
     title = track.get("title", "")
     artist = track.get("artist", "")
@@ -1105,13 +1712,18 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
         audio.delall("USLT")
         audio.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
 
-    if track.get("cover_url"):
+    key_value = track.get("_key") or track_key(track)
+    audio.delall("TXXX:BRAINZPOD_KEY")
+    audio.add(TXXX(encoding=3, desc="BRAINZPOD_KEY", text=key_value))
+
+    if cover_url:
         try:
-            img = requests.get(track["cover_url"], timeout=20).content
+            img = _read_cover(cover_url)
+            audio.delall("APIC")
             audio.add(
                 APIC(
                     encoding=3,
-                    mime="image/jpeg",
+                    mime="image/png" if str(cover_url).lower().endswith(".png") else "image/jpeg",
                     type=3,
                     desc="Cover",
                     data=img
@@ -1123,13 +1735,6 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
     audio.save(file_path)
 
 def download_single_song(query, embed_lyrics=EMBED_LYRICS):
-    folder = MUSIC_DIR / "Singles"
-
-    folder.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
     track = {
         "artist": "",
         "title": query
@@ -1143,11 +1748,12 @@ def download_single_song(query, embed_lyrics=EMBED_LYRICS):
 
     track = enrich_metadata(track)
 
-    mp3 = download_song(track, folder)
+    mp3 = download_song(track)
 
     if mp3:
         embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
         console.print("[success]Finished single download![/success] 🎉")
+        auto_import()
 
 def download_album(album_name, embed_lyrics=EMBED_LYRICS):
     console.print(f"\n[bold magenta]Searching album:[/bold magenta] {album_name}")
@@ -1182,13 +1788,6 @@ def download_album(album_name, embed_lyrics=EMBED_LYRICS):
     ).json()
 
     album_title = sanitize(album["collectionName"])
-
-    folder = MUSIC_DIR / album_title
-
-    folder.mkdir(
-        parents=True,
-        exist_ok=True
-    )
 
     results = lookup.get("results", [])
     if any(item.get("wrapperType") for item in results):
@@ -1259,23 +1858,19 @@ def download_album(album_name, embed_lyrics=EMBED_LYRICS):
             disc_number=disc_num,
             disc_count=disc_count,
         )
-        target_mp3 = folder / f"{sanitize(file_stem)}.mp3"
-        legacy_mp3 = folder / f"{sanitize(track['title'])}.mp3"
-        if legacy_mp3 != target_mp3 and legacy_mp3.exists() and not target_mp3.exists():
-            console.print(f"  [info]Renaming existing track:[/info] {legacy_mp3.name} -> {target_mp3.name}")
-            legacy_mp3.rename(target_mp3)
 
         console.print(
             f"[bold blue][{idx}/{len(tracks)}][/bold blue] "
             f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
         )
 
-        mp3 = download_song(track, folder, filename_stem=file_stem)
+        mp3 = download_song(track, filename_stem=file_stem)
 
         if mp3:
             embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
 
     console.print("\n[success]Album finished![/success] 🎧")
+    auto_import()
 
 def select_playlists(playlists):
     console.print(Panel("Available Playlists", expand=False, style="bold cyan"))
@@ -1454,14 +2049,475 @@ def show_lastfm_menu(limit=DEFAULT_LIMIT):
             console.print("[danger]Invalid input. Enter numbers separated by commas (e.g. 1, 3) or 'limit 50'.[/danger]")
 
 
+def migrate_library(dry_run=False, delete_duplicates=True):
+    """Move loose playlist folders/files into the canonical library.
+
+    Idempotent: registered files are skipped, duplicates are deleted, and old
+    folder names become playlist manifests.
+    """
+    library_dir().mkdir(parents=True, exist_ok=True)
+    playlists_dir().mkdir(parents=True, exist_ok=True)
+    manifest = load_library()
+    registered_paths = {rec["path"] for rec in manifest["tracks"].values()}
+    seen = dict(manifest["tracks"])
+    playlist_keys = load_playlists()
+    moved = deleted = skipped = 0
+    old_dirs = set()
+
+    media = [
+        p for p in MUSIC_DIR.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".mp3", ".m4a", ".mp4")
+    ]
+    for path in media:
+        try:
+            rel = path.relative_to(MUSIC_DIR)
+        except ValueError:
+            continue
+        top = rel.parts[0]
+        if top in ("Manifest", "Playlists"):
+            continue
+        if str(rel) in registered_paths:
+            continue
+
+        tags = read_track_tags(path)
+        if not tags:
+            skipped += 1
+            console.print(f"  [warning]Skipping unreadable file:[/warning] {rel}")
+            continue
+        inferred = not tags.get("title") or not tags.get("artist")
+        if inferred:
+            # Untagged files: derive what we can from the library path.
+            if not tags.get("title"):
+                tags["title"] = re.sub(r"^\d+\s*-\s*", "", path.stem)
+            if not tags.get("artist") and len(rel.parts) >= 3 and rel.parts[0] == "Library":
+                tags["artist"] = rel.parts[1]
+                if len(rel.parts) >= 4 and not tags.get("album"):
+                    tags["album"] = rel.parts[2]
+        if not tags.get("title"):
+            skipped += 1
+            console.print(f"  [warning]Skipping untagged file:[/warning] {rel}")
+            continue
+
+        key = _key_from_tags(tags)
+        tags["_key"] = key
+        existing_key = key
+        if key not in seen:
+            existing_key = next((k for k, rec in seen.items() if _fuzzy_same(tags, rec)), key)
+        existing = seen.get(existing_key)
+
+        source = top if top != "Library" and len(rel.parts) > 1 else None
+        if source:
+            old_dirs.add(MUSIC_DIR / source)
+
+        if existing and (dry_run or (MUSIC_DIR / existing["path"]).exists()):
+            if delete_duplicates and path.resolve() != (MUSIC_DIR / existing["path"]).resolve():
+                if not dry_run:
+                    path.unlink()
+                deleted += 1
+                console.print(f"  [dim]Duplicate removed:[/dim] {rel}")
+            if source:
+                playlist_keys.setdefault(source, [])
+                if existing_key not in playlist_keys[source]:
+                    playlist_keys[source].append(existing_key)
+            continue
+
+        dest = library_destination(tags)
+        if dry_run:
+            console.print(f"  [dim]Would move:[/dim] {rel} -> {dest.relative_to(MUSIC_DIR)}")
+        else:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            if dest.resolve() != path.resolve():
+                if dest.exists() and dest.stat().st_size >= path.stat().st_size:
+                    path.unlink()
+                    console.print(f"  [dim]Kept larger copy:[/dim] {dest.relative_to(MUSIC_DIR)}")
+                else:
+                    if dest.exists():
+                        dest.unlink()
+                    shutil.move(str(path), str(dest))
+                    console.print(f"  [info]Moved:[/info] {rel} -> {dest.relative_to(MUSIC_DIR)}")
+
+        if not dry_run:
+            register_track(tags, dest)
+            if inferred:
+                # Write the inferred tags so iTunes can read them too.
+                embed_metadata(dest, tags, embed_lyrics=False)
+            seen[key] = load_library()["tracks"][key]
+        else:
+            seen[key] = {
+                "path": str(dest.relative_to(MUSIC_DIR)),
+                "title": tags.get("title") or "",
+                "artist": tags.get("artist") or "",
+                "duration": float(tags.get("duration") or 0),
+            }
+        moved += 1
+
+        if source:
+            playlist_keys.setdefault(source, [])
+            if key not in playlist_keys[source]:
+                playlist_keys[source].append(key)
+
+    if not dry_run:
+        for name, keys in playlist_keys.items():
+            save_playlist(name, keys)
+        # Remove empty legacy playlist folders.
+        for folder in sorted(old_dirs, key=lambda p: len(p.parts), reverse=True):
+            for sub in sorted(folder.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                if sub.is_dir() and not any(sub.iterdir()):
+                    try:
+                        sub.rmdir()
+                    except OSError:
+                        pass
+            if folder.is_dir() and not any(folder.iterdir()):
+                try:
+                    folder.rmdir()
+                except OSError:
+                    pass
+
+    console.print(
+        f"[success]Library migration:[/success] moved={moved} "
+        f"duplicates_deleted={deleted} skipped={skipped}"
+        + (" [yellow](dry run)[/yellow]" if dry_run else "")
+    )
+
+
+def _itunes_id(track):
+    """Stable identity for an iTunes track (PersistentID is not exposed via
+    the Windows COM binding; TrackDatabaseID is)."""
+    for attr in ("TrackDatabaseID", "trackID"):
+        try:
+            value = getattr(track, attr)
+            if value:
+                return str(value)
+        except Exception:
+            pass
+    return ""
+
+
+def _itunes_track_info(track):
+    raw_duration = float(getattr(track, "Duration", 0) or 0)
+    return {
+        "persistent_id": _itunes_id(track),
+        "name": str(getattr(track, "Name", "") or ""),
+        "artist": str(getattr(track, "Artist", "") or ""),
+        "album": str(getattr(track, "Album", "") or ""),
+        # COM reports ms in most builds; the >10000 heuristic covers seconds.
+        "duration": raw_duration / 1000.0 if raw_duration > 10000 else raw_duration,
+        "location": str(getattr(track, "Location", "") or ""),
+    }
+
+
+def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, launch=True):
+    """Idempotently add the canonical library + playlists to iTunes and merge
+    duplicate library entries (keeping the canonical file)."""
+    try:
+        import win32com.client as win32
+    except Exception:
+        return {"error": "pywin32 is not installed"}
+
+    try:
+        if not launch:
+            # Dispatch launches iTunes when it isn't running; the watcher must
+            # not do that, so check the process first.
+            try:
+                listing = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq iTunes.exe"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                ).stdout.lower()
+                if "itunes.exe" not in listing:
+                    return {"error": "iTunes is not running"}
+            except Exception:
+                pass
+        app = win32.Dispatch("iTunes.Application")
+        library = app.LibraryPlaylist
+        source = app.LibrarySource
+        total = int(library.Tracks.Count)
+    except Exception as e:
+        return {"error": f"iTunes COM unavailable ({e})"}
+
+    entries = []
+    for i in range(1, total + 1):
+        try:
+            com = library.Tracks.Item(i)
+            entries.append((com, _itunes_track_info(com)))
+        except Exception:
+            continue
+
+    # Drop library entries whose file we moved/deleted (e.g. migration renames).
+    stale_removed = 0
+    if delete_duplicates and not dry_run:
+        kept_entries = []
+        library_root = MUSIC_DIR.resolve()
+        for com, info in entries:
+            remove = False
+            if info["location"]:
+                try:
+                    location = Path(info["location"]).resolve()
+                    location.relative_to(library_root)
+                    remove = not location.exists()
+                except Exception:
+                    remove = False
+            if remove:
+                try:
+                    com.Delete()
+                    stale_removed += 1
+                    continue
+                except Exception:
+                    pass
+            kept_entries.append((com, info))
+        entries = kept_entries
+
+    by_name = {}
+    by_location = {}
+    by_id = {}
+    for com, info in entries:
+        by_name.setdefault((clean_str(info["name"]), clean_str(info["artist"])), []).append((com, info))
+        if info["location"]:
+            try:
+                by_location[str(Path(info["location"]).resolve()).lower()] = (com, info)
+            except Exception:
+                pass
+        if info["persistent_id"]:
+            by_id[info["persistent_id"]] = (com, info)
+
+    def find_existing(record):
+        stored_id = str(record.get("itunes_persistent_id") or "")
+        if stored_id and stored_id in by_id:
+            return by_id[stored_id]
+        # The path is the next strongest identity: it survives stale/blank tags.
+        try:
+            location = str((MUSIC_DIR / record["path"]).resolve()).lower()
+        except Exception:
+            location = ""
+        if location and location in by_location:
+            com, info = by_location[location]
+            try:
+                com.UpdateInfoFromFile()
+                info = _itunes_track_info(com)
+                by_location[location] = (com, info)
+            except Exception:
+                pass
+            return com, info
+        pair = (clean_str(record.get("title", "")), clean_str(record.get("artist", "")))
+        want = float(record.get("duration") or 0)
+        for com, info in by_name.get(pair, []):
+            if not want or not info["duration"] or abs(info["duration"] - want) <= 3:
+                return com, info
+        return None, None
+
+    playlists = {}
+    try:
+        pls = source.Playlists
+        for i in range(1, pls.Count + 1):
+            try:
+                pl = pls.Item(i)
+                name = str(pl.Name)
+                # 2 = user playlist; skip library/movie/podcast sources.
+                if int(getattr(pl, "Kind", 0) or 0) != 2:
+                    continue
+            except Exception:
+                continue
+            ids = set()
+            try:
+                for j in range(1, pl.Tracks.Count + 1):
+                    ids.add(_itunes_id(pl.Tracks.Item(j)))
+            except Exception:
+                pass
+            playlists[name] = {"obj": pl, "ids": ids}
+    except Exception:
+        pass
+
+    def ensure_playlist(name):
+        if name in playlists:
+            return playlists[name]
+        obj = None
+        if not dry_run:
+            try:
+                obj = app.CreatePlaylist(name)
+            except Exception:
+                obj = None
+        playlists[name] = {"obj": obj, "ids": set()}
+        return playlists[name]
+
+    def add_to_playlist(name, com, info):
+        entry = ensure_playlist(name)
+        pid = info["persistent_id"]
+        if pid in entry["ids"]:
+            return False
+        if not dry_run and entry["obj"] is not None:
+            try:
+                entry["obj"].AddTrack(com)
+            except Exception:
+                return False
+        entry["ids"].add(pid)
+        return True
+
+    manifest = load_library()
+    added = matched = missing = failed = 0
+    imported = {}
+    for key, record in manifest["tracks"].items():
+        path = MUSIC_DIR / record["path"]
+        if not path.exists():
+            missing += 1
+            continue
+        com, info = find_existing(record)
+        if com is None:
+            if dry_run:
+                added += 1
+                continue
+            try:
+                # AddFile returns an IITOperationStatus, not a track.
+                operation = library.AddFile(str(path.resolve()))
+                com = None
+                if operation is not None and operation.Tracks.Count > 0:
+                    com = operation.Tracks.Item(1)
+            except Exception:
+                com = None
+            if com is None:
+                com, info = find_existing(record)
+            else:
+                info = _itunes_track_info(com)
+            if com is None or info is None:
+                failed += 1
+                continue
+            by_name.setdefault((clean_str(info["name"]), clean_str(info["artist"])), []).append((com, info))
+            added += 1
+        else:
+            matched += 1
+        record["itunes_persistent_id"] = info["persistent_id"]
+        imported[key] = (com, info)
+        add_to_playlist("All Music", com, info)
+
+    for name, keys in load_playlists().items():
+        for key in keys:
+            entry = imported.get(key)
+            if entry:
+                add_to_playlist(name, entry[0], entry[1])
+
+    duplicates_removed = 0
+    files_deleted = 0
+    if delete_duplicates:
+        canonical = {
+            str((MUSIC_DIR / rec["path"]).resolve()).lower()
+            for rec in manifest["tracks"].values()
+        }
+        groups = {}
+        for com, info in entries:
+            groups.setdefault((clean_str(info["name"]), clean_str(info["artist"])), []).append((com, info))
+        for group in groups.values():
+            if len(group) < 2:
+                continue
+            ordered = sorted(group, key=lambda pair: pair[1]["duration"] or 0)
+            kept = []
+            for com, info in ordered:
+                twin = next(
+                    (
+                        k for k in kept
+                        if not info["duration"] or not k[1]["duration"]
+                        or abs(info["duration"] - k[1]["duration"]) <= 1.5
+                    ),
+                    None,
+                )
+                if twin is None:
+                    kept.append((com, info))
+                    continue
+                keeper = twin
+                twin_path = str(Path(twin[1]["location"]).resolve()).lower() if twin[1]["location"] else ""
+                info_path = str(Path(info["location"]).resolve()).lower() if info["location"] else ""
+                if twin_path not in canonical and info_path in canonical:
+                    keeper = (com, info)
+                duplicates_removed += 1
+                if dry_run:
+                    continue
+                for name, entry in playlists.items():
+                    if info["persistent_id"] in entry["ids"] and keeper[1]["persistent_id"] not in entry["ids"]:
+                        try:
+                            entry["obj"].AddTrack(keeper[0])
+                            entry["ids"].add(keeper[1]["persistent_id"])
+                        except Exception:
+                            pass
+                try:
+                    com.Delete()
+                except Exception:
+                    continue
+                if delete_files and info["location"]:
+                    duplicate_file = Path(info["location"])
+                    try:
+                        resolved = str(duplicate_file.resolve()).lower()
+                    except Exception:
+                        resolved = ""
+                    if resolved and resolved not in canonical:
+                        try:
+                            duplicate_file.unlink()
+                            files_deleted += 1
+                        except Exception:
+                            pass
+
+    if not dry_run:
+        save_library(manifest)
+
+    return {
+        "added": added,
+        "matched": matched,
+        "missing": missing,
+        "failed": failed,
+        "duplicates_removed": duplicates_removed,
+        "stale_removed": stale_removed,
+        "files_deleted": files_deleted,
+        "dry_run": dry_run,
+    }
+
+
+def auto_import():
+    if not AUTO_IMPORT_ITUNES:
+        return
+    result = import_to_itunes()
+    if "error" in result:
+        console.print(f"[warning]iTunes import skipped:[/warning] {result['error']}")
+        return
+    console.print(
+        f"[success]iTunes:[/success] added={result['added']} "
+        f"matched={result['matched']} duplicates_removed={result['duplicates_removed']} "
+        f"files_deleted={result['files_deleted']}"
+    )
+
+
+def watch_library(interval=300, dry_run=False):
+    console.print(
+        f"[info]Watching {MUSIC_DIR} every {interval}s; Ctrl+C to stop.[/info]"
+    )
+    while True:
+        try:
+            migrate_library(dry_run=dry_run)
+            result = import_to_itunes(dry_run=dry_run, launch=False)
+            if "error" in result:
+                console.print(f"[warning]iTunes:[/warning] {result['error']}")
+            else:
+                console.print(
+                    f"[success]iTunes sync:[/success] added={result['added']} "
+                    f"duplicates_removed={result['duplicates_removed']} "
+                    f"files_deleted={result['files_deleted']}"
+                )
+        except KeyboardInterrupt:
+            break
+        except Exception as e:
+            console.print(f"[danger]Watch error:[/danger] {e}")
+        try:
+            time.sleep(interval)
+        except KeyboardInterrupt:
+            break
+
+
 def main():
+    global AUTO_IMPORT_ITUNES
     parser = argparse.ArgumentParser(description="BrainzPod Music Downloader & Last.fm Playlist Generator")
 
     parser.add_argument(
         "mode",
         nargs="?",
         default="playlist",
-        help="Mode: playlist, song, album, or lastfm"
+        help="Mode: playlist, song, album, migrate, import, watch, or lastfm"
     )
 
     parser.add_argument(
@@ -1526,10 +2582,50 @@ def main():
         help="Disable fetching and embedding lyrics"
     )
 
+    parser.add_argument(
+        "--no-import",
+        action="store_true",
+        help="Do not run the iTunes import/dedupe after downloading"
+    )
+
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="For migrate/import/watch: report changes without writing or deleting"
+    )
+
+    parser.add_argument(
+        "--interval",
+        type=int,
+        default=300,
+        help="Seconds between watch passes (default: 300)"
+    )
+
     args = parser.parse_args()
+
+    if args.no_import:
+        AUTO_IMPORT_ITUNES = False
 
     should_embed_lyrics = EMBED_LYRICS and not args.no_lyrics
     query = " ".join(args.query).strip()
+
+    if args.mode == "migrate":
+        migrate_library(dry_run=args.dry_run)
+        if not args.no_import and not args.dry_run:
+            auto_import()
+        return
+
+    if args.mode == "import":
+        result = import_to_itunes(dry_run=args.dry_run)
+        if "error" in result:
+            console.print(f"[danger]iTunes import failed:[/danger] {result['error']}")
+        else:
+            console.print(f"[success]iTunes import:[/success] {result}")
+        return
+
+    if args.mode == "watch":
+        watch_library(interval=args.interval, dry_run=args.dry_run)
+        return
 
     if args.mode == "song":
         if not query:
@@ -1623,6 +2719,7 @@ def main():
                     "fetch": opt["fetch"]
                 })
 
+    downloaded_any = False
     for playlist in playlists:
         pname = sanitize(playlist["title"])
 
@@ -1640,17 +2737,16 @@ def main():
             console.print(f"[warning]No tracks found for '{pname}'. Skipping.[/warning]\n")
             continue
 
-        folder = MUSIC_DIR / pname
-
-        if folder.exists():
-            shutil.rmtree(folder)
-
-        folder.mkdir(
-            parents=True,
-            exist_ok=True
-        )
+        legacy_folder = MUSIC_DIR / pname
+        if legacy_folder.exists():
+            console.print(
+                f"[warning]Legacy folder '{pname}' still exists; run "
+                f"[bold]py sync.py migrate[/bold] to move it into the library.[/warning]"
+            )
 
         console.print(f"[success]Tracks found:[/success] {len(tracks)}\n")
+
+        playlist_keys = []
 
         for idx, track in enumerate(tracks, start=1):
 
@@ -1661,14 +2757,22 @@ def main():
 
             track = enrich_metadata(track)
 
-            mp3 = download_song(track, folder)
+            mp3 = download_song(track, playlist=pname)
 
             if not mp3:
                 continue
 
             embed_metadata(mp3, track, embed_lyrics=should_embed_lyrics)
+            playlist_keys.append(track_key(track))
+            downloaded_any = True
 
             print("Finished")
+
+        if playlist_keys:
+            save_playlist(pname, playlist_keys)
+
+    if downloaded_any:
+        auto_import()
 
 
 if __name__ == "__main__":

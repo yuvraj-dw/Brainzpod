@@ -1,9 +1,12 @@
 {
   "lastfm_user": "YOUR_LASTFM_USERNAME",
   "listenbrainz_user": "YOUR_LISTENBRAINZ_USERNAME",
+  "spotify_client_id": "YOUR_SPOTIFY_CLIENT_ID",
+  "spotify_client_secret": "YOUR_SPOTIFY_CLIENT_SECRET",
   "music_dir": "./Music",
   "playlist_limit": 20,
   "embed_lyrics": true,
+  "auto_import_itunes": true,
   "bad_words": [
     "slowed",
     "reverb",

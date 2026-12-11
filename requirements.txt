@@ -3,3 +3,4 @@ rich
 mutagen
 requests
 pydes
+pywin32; sys_platform == "win32"
