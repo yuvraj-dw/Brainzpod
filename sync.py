@@ -1042,13 +1042,18 @@ def search_jiosaavn(query, expected_artist="", expected_title="", expected_durat
                     continue
                 if expected_title and not titles_match(expected_title, song):
                     continue
-                if expected_artist and not artists_match(expected_artist, all_artists):
-                    continue
 
                 dur = int(item.get("duration", 0) or 0)
                 dur_diff = abs(dur - expected_duration) if (expected_duration and dur) else 0
                 if expected_duration and dur and dur_diff > 20:
                     continue
+
+                if expected_artist and not artists_match(expected_artist, all_artists):
+                    # Translated/aliased artist names (Shirley Kwan ↔ 關淑怡):
+                    # accept a near-exact title + duration match even when the
+                    # credited artist is in another script.
+                    if not (expected_duration and dur and dur_diff <= 2):
+                        continue
 
                 score = 100 - dur_diff
                 if item.get("320kbps") == "true":
@@ -1457,6 +1462,10 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
             "bestaudio/best",
             "--no-playlist",
             "--no-update",
+            # Let yt-dlp fetch the current JS challenge solver; the bundled one
+            # goes stale and produces "addOnDisposeCallback" errors.
+            "--remote-components",
+            "ejs:github",
             # Search several results and skip karaoke/instrumental/cover/
             # slowed re-uploads instead of blindly taking the first hit.
             *(["--match-filter", match_filter] if match_filter else []),
