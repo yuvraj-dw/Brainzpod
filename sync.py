@@ -2,6 +2,7 @@ import re
 import json
 import html
 import time
+import os
 import shutil
 import hashlib
 import base64
@@ -1005,7 +1006,22 @@ def _atomic_json_write(path, data):
     tmp = path.with_suffix(path.suffix + ".tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
-    tmp.replace(path)
+        f.flush()
+        os.fsync(f.fileno())
+    # Windows antivirus/indexers can hold the target briefly; retry the swap.
+    for attempt in range(6):
+        try:
+            tmp.replace(path)
+            return
+        except OSError:
+            time.sleep(0.2 * (attempt + 1))
+    # Last resort: write the target directly so progress isn't lost.
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
 
 
 def load_library():
@@ -2453,6 +2469,41 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
                             files_deleted += 1
                         except Exception:
                             pass
+
+    # Files deleted from the canonical library must leave iTunes too — including
+    # when iTunes copied them into its own media folder (the stored track ID
+    # still points at them).
+    missing_keys = set()
+    for key, record in list(manifest["tracks"].items()):
+        if (MUSIC_DIR / record["path"]).exists():
+            continue
+        missing_keys.add(key)
+        stored_id = str(record.get("itunes_persistent_id") or "")
+        com = by_id.get(stored_id, (None, None))[0] if stored_id else None
+        if com is None:
+            try:
+                location = str((MUSIC_DIR / record["path"]).resolve()).lower()
+            except Exception:
+                location = ""
+            entry = by_location.get(location)
+            com = entry[0] if entry else None
+        if com is not None:
+            if dry_run:
+                stale_removed += 1
+            else:
+                try:
+                    com.Delete()
+                    stale_removed += 1
+                except Exception:
+                    pass
+        if not dry_run:
+            del manifest["tracks"][key]
+
+    if missing_keys and not dry_run:
+        for name, keys in load_playlists().items():
+            kept = [k for k in keys if k not in missing_keys]
+            if kept != keys:
+                save_playlist(name, kept)
 
     if not dry_run:
         save_library(manifest)

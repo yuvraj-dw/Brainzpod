@@ -330,6 +330,11 @@ Automation:
 - Every `song`, `album`, and playlist run automatically imports and dedupes when it finishes. Disable per run with `--no-import`.
 - Run `py sync.py watch` at login (Windows Task Scheduler) to adopt files dropped into `Music/` and dedupe every 5 minutes (default `--interval 300`).
 
+Deleting a file from `Library/` and running `py sync.py import` (or letting
+`watch` run) removes the matching iTunes entry and its playlist references —
+including when iTunes copied the file into its own media folder. Re-adding the
+file and running `migrate` + `import` restores it.
+
 iPod: in iTunes, choose **Sync only selected playlists** and tick `All Music` plus
 the generated playlists. A duplicate that still sneaks into iTunes is therefore
 never synced to the device, and the next `import` removes it.
