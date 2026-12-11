@@ -1332,6 +1332,25 @@ def add_to_playlist(name, key):
     save_playlist(name, keys)
 
 
+def _audio_duration(path):
+    try:
+        suffix = path.suffix.lower()
+        if suffix == ".mp3":
+            return float(MP3(path).info.length or 0)
+        if suffix in (".m4a", ".mp4"):
+            return float(MP4(path).info.length or 0)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _duration_ok(actual, expected):
+    """Reject previews/Shorts/truncated files when the expected length is known."""
+    if not expected or not actual:
+        return True
+    return (expected * 0.75) <= actual <= (expected * 1.25 + 5)
+
+
 def download_song(track, outdir=None, filename_stem=None, playlist=None):
     artist = track.get("artist", "").strip()
     title = track.get("title", "").strip()
@@ -1426,7 +1445,14 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
             )
 
             if result.returncode == 0 and final_mp3.exists():
-                return _done(final_mp3)
+                actual = _audio_duration(final_mp3)
+                if _duration_ok(actual, expected_duration):
+                    return _done(final_mp3)
+                console.print(
+                    f"  [warning]Downloaded {actual:.0f}s vs expected "
+                    f"{float(expected_duration):.0f}s; rejecting and falling back.[/warning]"
+                )
+                final_mp3.unlink(missing_ok=True)
             else:
                 console.print("  [warning]JioSaavn download failed, falling back to yt-dlp[/warning]")
         except Exception as e:
@@ -1445,7 +1471,16 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
         )
         if marker not in (title or "").lower()
     ]
-    match_filter = "title !~= (?i)(" + "|".join(blocked) + ")" if blocked else None
+    match_filters = []
+    if blocked:
+        match_filters.append("title !~= (?i)(" + "|".join(blocked) + ")")
+    if expected_duration:
+        # Keep the search from selecting Shorts/previews/1-hour edits.
+        low = max(10, expected_duration * 0.75)
+        high = expected_duration * 1.25 + 5
+        match_filters.append(f"duration >= {low:.0f}")
+        match_filters.append(f"duration <= {high:.0f}")
+    match_filter = " & ".join(match_filters) if match_filters else None
 
     def _run_ytdlp_audio(target):
         cmd = [
@@ -1494,15 +1529,29 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
     # --max-downloads exits 101 by design once the first match is saved, so the
     # produced MP3 (not the exit code) is the success signal.
     if final_mp3.exists():
-        _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
-        return _done(final_mp3)
+        actual = _audio_duration(final_mp3)
+        if _duration_ok(actual, expected_duration):
+            _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
+            return _done(final_mp3)
+        console.print(
+            f"  [warning]YouTube file is {actual:.0f}s vs expected "
+            f"{float(expected_duration):.0f}s; rejecting.[/warning]"
+        )
+        final_mp3.unlink(missing_ok=True)
 
     if track.get("youtube_url"):
         console.print(f"  [warning]YouTube search failed, trying Last.fm playlink:[/warning] {track['youtube_url']}")
         result = _run_ytdlp_audio(track["youtube_url"])
         if final_mp3.exists():
-            _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
-            return _done(final_mp3)
+            actual = _audio_duration(final_mp3)
+            if _duration_ok(actual, expected_duration):
+                _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
+                return _done(final_mp3)
+            console.print(
+                f"  [warning]Playlink file is {actual:.0f}s vs expected "
+                f"{float(expected_duration):.0f}s; rejecting.[/warning]"
+            )
+            final_mp3.unlink(missing_ok=True)
 
     if result.returncode != 0:
         print("yt-dlp failed")
