@@ -729,6 +729,100 @@ def fetch_spotify_metadata(artist, title):
     return {}
 
 
+def fetch_spotify_album(query):
+    """Album + full tracklist from Spotify (used when iTunes has no release)."""
+    if not query:
+        return None
+    token = _spotify_access_token()
+    if not token:
+        return None
+    headers = {"Authorization": f"Bearer {token}"}
+    q_tokens = set(clean_str(query).split())
+    best = None
+    best_score = None
+    market = "IN"
+    for market in ("IN", "US"):
+        try:
+            r = requests.get(
+                f"{SPOTIFY_API_URL}/search",
+                params={"q": query, "type": "album", "limit": 20, "market": market},
+                headers=headers,
+                timeout=20,
+            )
+            if r.status_code == 401:
+                _spotify_token["value"] = ""
+                _spotify_token["expires_at"] = 0.0
+                continue
+            if r.status_code != 200:
+                continue
+            items = (r.json().get("albums") or {}).get("items") or []
+        except Exception:
+            continue
+
+        for item in items:
+            name = item.get("name") or ""
+            artists = ", ".join(a.get("name", "") for a in item.get("artists", []))
+            if not name:
+                continue
+            if is_bad_result(name, query) or is_bad_result(artists, query):
+                continue
+            t = set(clean_str(name).split())
+            a = set(clean_str(artists).split())
+            score = 100 * len(q_tokens & (t | a)) / max(len(q_tokens), 1)
+            if t and t <= q_tokens:
+                score += 40
+            if a and a <= q_tokens:
+                score += 40
+            score += (item.get("popularity") or 0) / 10.0
+            if best_score is None or score > best_score:
+                best, best_score = item, score
+        if best:
+            break
+    if not best or not best.get("id"):
+        return None
+
+    try:
+        r = requests.get(
+            f"{SPOTIFY_API_URL}/albums/{best['id']}",
+            params={"market": market},
+            headers=headers,
+            timeout=20,
+        )
+        if r.status_code != 200:
+            return None
+        data = r.json()
+    except Exception:
+        return None
+
+    album_artists = ", ".join(a.get("name", "") for a in data.get("artists", []))
+    album_name = data.get("name") or best.get("name") or ""
+    year = (data.get("release_date") or "")[:4]
+    images = data.get("images") or []
+    cover = images[0].get("url") if images else ""
+    items = (data.get("tracks") or {}).get("items") or []
+    disc_count = max([int(t.get("disc_number") or 1) for t in items] or [1])
+    tracks = []
+    for item in items:
+        track_artists = ", ".join(a.get("name", "") for a in item.get("artists", []))
+        tracks.append({
+            "title": item.get("name") or "",
+            "artist": track_artists or album_artists,
+            "album": album_name,
+            "album_artist": album_artists,
+            "year": year,
+            "cover_url": cover,
+            "duration": (item.get("duration_ms") or 0) / 1000.0,
+            "track_number": int(item.get("track_number") or 0),
+            "track_count": len(items),
+            "disc_number": int(item.get("disc_number") or 1),
+            "disc_count": disc_count,
+            "_spotify_id": item.get("id") or "",
+        })
+    if not tracks:
+        return None
+    return {"name": album_name, "artist": album_artists, "tracks": tracks}
+
+
 def enrich_metadata(track):
     # Spotify has the cleanest album/art data, so it leads when keys are set.
     # JioSaavn still resolves the audio and supplies its verified match.
@@ -1771,8 +1865,43 @@ def download_single_song(query, embed_lyrics=EMBED_LYRICS):
         console.print("[success]Finished single download![/success] 🎉")
         auto_import()
 
+def _album_file_stem(track):
+    if not track.get("track_number"):
+        return None
+    return format_album_filename(
+        track["title"],
+        int(track["track_number"]),
+        track_count=int(track.get("track_count") or 0) or None,
+        disc_number=int(track.get("disc_number") or 1),
+        disc_count=int(track.get("disc_count") or 1),
+    )
+
+
+def _download_album_tracks(tracks, embed_lyrics):
+    for idx, track in enumerate(tracks, start=1):
+        console.print(
+            f"[bold blue][{idx}/{len(tracks)}][/bold blue] "
+            f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
+        )
+        mp3 = download_song(track, filename_stem=_album_file_stem(track))
+        if mp3:
+            embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
+
+
 def download_album(album_name, embed_lyrics=EMBED_LYRICS):
     console.print(f"\n[bold magenta]Searching album:[/bold magenta] {album_name}")
+
+    # Spotify has releases iTunes/Apple sometimes doesn't carry at all.
+    spotify = fetch_spotify_album(album_name)
+    if spotify:
+        console.print(
+            f"[success]Spotify album:[/success] {spotify['artist']} - "
+            f"{spotify['name']} ({len(spotify['tracks'])} tracks)\n"
+        )
+        _download_album_tracks(spotify["tracks"], embed_lyrics)
+        console.print("\n[success]Album finished![/success] 🎧")
+        auto_import()
+        return
 
     url = "https://itunes.apple.com/search"
 
@@ -1803,8 +1932,6 @@ def download_album(album_name, embed_lyrics=EMBED_LYRICS):
         timeout=20
     ).json()
 
-    album_title = sanitize(album["collectionName"])
-
     results = lookup.get("results", [])
     if any(item.get("wrapperType") for item in results):
         raw_tracks = [
@@ -1822,15 +1949,15 @@ def download_album(album_name, embed_lyrics=EMBED_LYRICS):
             pair[0],
         )
     )
-    tracks = [pair[1] for pair in indexed_tracks]
+    raw_tracks = [pair[1] for pair in indexed_tracks]
 
     disc_count = max(
-        [int(t.get("discCount") or 0) for t in tracks]
-        + [int(t.get("discNumber") or 1) for t in tracks],
+        [int(t.get("discCount") or 0) for t in raw_tracks]
+        + [int(t.get("discNumber") or 1) for t in raw_tracks],
         default=1,
     )
     per_disc_counts = {}
-    for t in tracks:
+    for t in raw_tracks:
         d = int(t.get("discNumber") or 1)
         per_disc_counts[d] = max(
             per_disc_counts.get(d, 0),
@@ -1838,21 +1965,20 @@ def download_album(album_name, embed_lyrics=EMBED_LYRICS):
             int(t.get("trackNumber") or 0),
         )
 
-    console.print(f"[success]Tracks found:[/success] {len(tracks)}\n")
+    console.print(f"[success]Tracks found:[/success] {len(raw_tracks)}\n")
 
     disc_seen = {}
-    for idx, t in enumerate(tracks, start=1):
+    tracks = []
+    for t in raw_tracks:
         disc_num = int(t.get("discNumber") or 1)
         disc_seen[disc_num] = disc_seen.get(disc_num, 0) + 1
         track_num = int(t.get("trackNumber") or disc_seen[disc_num])
         track_count = int(t.get("trackCount") or per_disc_counts.get(disc_num) or disc_seen[disc_num])
-
         cover = (
             t.get("artworkUrl100", "")
-             .replace("100x100", "1000x1000")
+            .replace("100x100", "1000x1000")
         )
-
-        track = {
+        tracks.append({
             "artist": t.get("artistName", ""),
             "title": t.get("trackName", ""),
             "album": t.get("collectionName", ""),
@@ -1865,26 +1991,9 @@ def download_album(album_name, embed_lyrics=EMBED_LYRICS):
             "track_count": track_count,
             "disc_number": disc_num,
             "disc_count": disc_count,
-        }
+        })
 
-        file_stem = format_album_filename(
-            track["title"],
-            track_num,
-            track_count=track_count,
-            disc_number=disc_num,
-            disc_count=disc_count,
-        )
-
-        console.print(
-            f"[bold blue][{idx}/{len(tracks)}][/bold blue] "
-            f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
-        )
-
-        mp3 = download_song(track, filename_stem=file_stem)
-
-        if mp3:
-            embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
-
+    _download_album_tracks(tracks, embed_lyrics)
     console.print("\n[success]Album finished![/success] 🎧")
     auto_import()
 

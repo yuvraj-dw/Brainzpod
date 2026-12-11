@@ -226,7 +226,7 @@ The file is saved to `Music/Singles/`.
 py sync.py album "Qala"
 ```
 
-The album is looked up on the iTunes API, tracks are sorted by disc and track number, tagged (`TRCK`/`TPOS`), and saved with zero-padded filenames (`01 - Track.mp3`, or `1-01 - Track.mp3` for multi-disc albums). Re-running `album` on an older unnumbered folder automatically renames existing tracks and backfills track numbers and lyrics without re-downloading. Works with:
+The album is looked up on Spotify first (full tracklist), falling back to the iTunes API. Tracks are sorted by disc and track number, tagged (`TRCK`/`TPOS`), and saved in `Library/` with zero-padded filenames (`01 - Track.mp3`, or `1-01 - Track.mp3` for multi-disc albums). Re-running `album` reuses existing files and backfills missing metadata/lyrics without re-downloading. Works with:
 - Movie soundtracks
 - Anime OSTs
 - Compilations
