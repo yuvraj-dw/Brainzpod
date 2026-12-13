@@ -37,7 +37,8 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 - **Dynamic Track Limits** — Adjust playlist track counts on the fly (e.g. typing `limit 50` in the menu), via CLI (`--limit 50`), or persistently in `config.json`.
 - **Download Single Songs & Full Albums** — Search and download by name or paste an album URL.
 - **Import Playlists from External Sources** — Parse track lists from YouTube, Apple Music, Spotify, and JioSaavn playlist URLs.
-- **Advanced Metadata & Lyrics Embedding** — iTunes-grade ID3/MP4 tags including Title, Artist, Album, Album Artist, Track/Disc Number (`TRCK`/`TPOS`), Genre, Year, Cover Art (500x500 or 1000x1000 resolution), and plain Embedded Lyrics (`USLT` / MP4 `©lyr`) fetched from LRCLIB & lyrics.ovh using `mutagen`.
+- **Advanced Metadata & Lyrics Embedding** — iTunes-grade ID3/MP4 tags including Title, Artist, Album, Album Artist, Track/Disc Number (`TRCK`/`TPOS`), Genre, Year, Cover Art (500x500 or 1000x1000 resolution), and **synced LRC lyrics** (`USLT` / MP4 `©lyr`) from LRCLIB when available, with plain lyrics as the fallback.
+- **Download Verification & Silence Trim** — an optional Shazam fingerprint check rejects mislabeled audio (including same-length B-sides), and leading silence is trimmed so LRC timestamps line up with playback.
 - **Preserved Album Ordering** — Album tracks are sorted by disc & track number, tagged with `TRCK`/`TPOS`, and saved with zero-padded filenames (`01 - Track.mp3`, or `1-01 - Track.mp3` for multi-disc releases).
 - **Album Artist Support** — Groups soundtracks and compilations correctly in iPods/iTunes, preventing multi-artist albums (e.g. Bollywood soundtracks) from splitting.
 - **One Copy Per Recording** — All downloads land in a canonical `Library/`; playlists are manifests, not file copies.
@@ -130,6 +131,7 @@ Create a `config.json` in the project root:
   "music_dir": "./Music",
   "playlist_limit": 20,
   "embed_lyrics": true,
+  "verify_downloads": true,
   "bad_words": [
     "slowed",
     "reverb",
@@ -138,7 +140,11 @@ Create a `config.json` in the project root:
     "concert",
     "8d",
     "bass boosted",
-    "edit"
+    "edit",
+    "b-side",
+    "b side",
+    "instrumental",
+    "karaoke"
   ]
 }
 ```
@@ -150,13 +156,27 @@ Create a `config.json` in the project root:
 | `lastfm_api_key`     | *(Optional)* Last.fm API key (only used if you have Last.fm Pro for weekly charts) |
 | `music_dir`          | Directory where downloaded music will be saved                 |
 | `playlist_limit`     | Default number of tracks per generated playlist (e.g. 20, 50, 100) |
-| `embed_lyrics`       | *(Optional)* Fetch and embed plain lyrics into tracks (`true` by default) |
+| `embed_lyrics`       | *(Optional)* Fetch and embed synced LRC when LRCLIB has it, plain lyrics otherwise (`true` by default) |
+| `verify_downloads`   | *(Optional)* Shazam-fingerprint each new download and reject a confident mismatch (`true` by default) |
 | `spotify_client_id`  | *(Optional)* Spotify app client id — improves metadata/artwork coverage |
 | `spotify_client_secret` | *(Optional)* Spotify app secret |
 | `auto_import_itunes` | *(Optional)* Run the iTunes importer after every download (`true` by default; Windows) |
-| `bad_words`          | Keywords that filter out unwanted remixes or bootlegs from search results |
+| `bad_words`          | Keywords that filter out unwanted remixes, bootlegs, B-sides, instrumentals and karaoke from search results |
 
 The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube results.
+
+### Synced lyrics & download hardening
+
+- LRCLIB's `syncedLyrics` is embedded unchanged when it contains at least two `[mm:ss.xx]` timestamps; otherwise plain lyrics are used (LRCLIB plain, then lyrics.ovh). Instrumental tracks get no lyrics.
+- Files that already contain lyrics are skipped during normal downloads. Upgrade the whole library, or one track:
+  ```powershell
+  python sync.py --refresh-all-lyrics --dry-run --limit 25
+  python sync.py --refresh-all-lyrics
+  python sync.py --refresh-lyrics "Reptilia"
+  ```
+  The bulk pass is synced-only: it never downgrades an existing synced tag to plain.
+- New downloads are checked with Shazam (`verify_downloads`) to catch a source that serves the wrong recording; set `"verify_downloads": false` if a regional/translated title is falsely rejected.
+- Leading silence (≥1 s, starting at 0) is detected with ffmpeg and trimmed, and the library duration is updated. This prevents a constant lyric offset on sources with a silent lead-in.
 
 ---
 
