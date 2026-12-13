@@ -7,6 +7,7 @@
   "playlist_limit": 20,
   "embed_lyrics": true,
   "auto_import_itunes": true,
+  "verify_downloads": true,
   "bad_words": [
     "slowed",
     "reverb",
@@ -15,6 +16,10 @@
     "concert",
     "8d",
     "bass boosted",
-    "edit"
+    "edit",
+    "b-side",
+    "b side",
+    "instrumental",
+    "karaoke"
   ]
 }
