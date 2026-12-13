@@ -6,6 +6,7 @@ import os
 import shutil
 import hashlib
 import base64
+import asyncio
 import unicodedata
 import requests
 import subprocess
@@ -83,6 +84,8 @@ COMPILATION_MARKERS = (
 DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
 EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
+# Fingerprint-check every download with Shazam. Off = trust source metadata.
+VERIFY_DOWNLOADS = bool(CONFIG.get("verify_downloads", True))
 
 HEADERS = {
     "User-Agent": "BrainzPod/1.0",
@@ -1351,6 +1354,268 @@ def _duration_ok(actual, expected):
     return (expected * 0.75) <= actual <= (expected * 1.25 + 5)
 
 
+_SILENCE_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
+_SILENCE_END_RE = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
+
+
+def _detect_leading_silence(path):
+    """Seconds of silence at the very start of the file (0.0 when none).
+
+    A leading gap shifts every lyric timestamp; 5s of silence is the offset
+    that made synced lyrics look broken, so only silence that begins at ~0 and
+    lasts at least a second is reported.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return 0.0
+
+    cmd = [
+        "ffmpeg",
+        "-hide_banner",
+        "-nostats",
+        "-i", str(path),
+        "-af", "silencedetect=noise=-50dB:d=1.5",
+        "-f", "null",
+        "-",
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=120,
+        )
+    except Exception:
+        return 0.0
+
+    stderr = result.stderr
+    if not isinstance(stderr, str) or not stderr:
+        return 0.0
+
+    starts = [float(m.group(1)) for m in _SILENCE_START_RE.finditer(stderr)]
+    ends = [float(m.group(1)) for m in _SILENCE_END_RE.finditer(stderr)]
+    if not starts or not ends:
+        return 0.0
+
+    start, end = starts[0], ends[0]
+    # "At ~0" absorbs codec priming/timestamp rounding at the file start.
+    if start > 0.25 or end <= start:
+        return 0.0
+    if (end - start) < 1.0:
+        return 0.0
+    return end
+
+
+def _restore_stream_copy_tags(original, new_path):
+    """Reattach frames a stream-copy trim dropped (USLT/APIC/TXXX, ©lyr...)."""
+    suffix = new_path.suffix.lower()
+    if suffix == ".mp3":
+        try:
+            new_tags = ID3(new_path)
+        except Exception:
+            new_tags = ID3()
+        changed = False
+        for frame in original.values():
+            try:
+                if frame.FrameID not in new_tags:
+                    new_tags.add(frame)
+                    changed = True
+            except Exception:
+                continue
+        if changed:
+            try:
+                new_tags.save(new_path)
+            except Exception:
+                pass
+        return
+
+    if suffix in (".m4a", ".mp4"):
+        try:
+            new_tags = MP4(new_path)
+        except Exception:
+            return
+        changed = False
+        for key, value in original.items():
+            if key not in new_tags:
+                try:
+                    new_tags[key] = value
+                    changed = True
+                except Exception:
+                    continue
+        if changed:
+            try:
+                new_tags.save()
+            except Exception:
+                pass
+
+
+def _trim_leading_silence(path):
+    """Stream-copy away leading silence; return seconds trimmed (0 when none)."""
+    path = Path(path)
+    if not path.is_file():
+        return 0.0
+
+    original_duration = _audio_duration(path)
+    # Short files (jingles, interludes) and unknown lengths are left untouched.
+    if original_duration < 30:
+        return 0.0
+
+    detected = _detect_leading_silence(path)
+    if detected < 1.0 or detected > 30.0:
+        return 0.0
+
+    suffix = path.suffix
+    tmp = path.with_name(f"{path.stem}.trim{suffix}")
+    tmp.unlink(missing_ok=True)
+
+    original_tags = None
+    if suffix.lower() == ".mp3":
+        try:
+            original_tags = ID3(path)
+        except Exception:
+            original_tags = None
+    elif suffix.lower() in (".m4a", ".mp4"):
+        try:
+            original_tags = MP4(path)
+        except Exception:
+            original_tags = None
+
+    cmd = [
+        "ffmpeg",
+        "-y",
+        "-hide_banner",
+        "-nostats",
+        "-ss", f"{detected:.3f}",
+        "-i", str(path),
+        "-c", "copy",
+        "-map_metadata", "0",
+        str(tmp),
+    ]
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=180,
+        )
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        return 0.0
+
+    if result.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        tmp.unlink(missing_ok=True)
+        return 0.0
+
+    new_duration = _audio_duration(tmp)
+    expected_duration = original_duration - detected
+    if new_duration <= 0 or abs(new_duration - expected_duration) > 2.0:
+        tmp.unlink(missing_ok=True)
+        return 0.0
+
+    if original_tags is not None:
+        _restore_stream_copy_tags(original_tags, tmp)
+
+    # Windows indexers/antivirus can hold the target briefly; retry the swap.
+    for attempt in range(6):
+        try:
+            os.replace(tmp, path)
+            break
+        except OSError:
+            time.sleep(0.2 * (attempt + 1))
+    else:
+        tmp.unlink(missing_ok=True)
+        return 0.0
+
+    return detected
+
+
+def _trim_and_update_duration(track, path, source="download"):
+    """Trim leading silence and keep library.json's duration in sync."""
+    trimmed = _trim_leading_silence(path)
+    if trimmed <= 0:
+        return 0.0
+    new_duration = _audio_duration(path)
+    if new_duration > 0:
+        track["duration"] = new_duration
+    console.print(
+        f"  [info]Trimmed {trimmed:.2f}s of leading silence from {source} file "
+        f"(new duration {new_duration:.1f}s).[/info]"
+    )
+    return trimmed
+
+
+_shazam_unavailable_logged = False
+
+
+def _log_shazam_unavailable(message):
+    global _shazam_unavailable_logged
+    if _shazam_unavailable_logged:
+        return
+    _shazam_unavailable_logged = True
+    console.print(f"  [dim]{message}[/dim]")
+
+
+def _verify_audio_identity(path, title, artist):
+    """Fingerprint the file with Shazam: True/False, or None when it can't tell.
+
+    Catches mislabeled downloads (a B-side tagged as the single). Optional by
+    design: a missing package, offline machine, or Shazam outage yields None and
+    never blocks the pipeline.
+    """
+    if not VERIFY_DOWNLOADS:
+        return None
+
+    path = Path(path)
+    try:
+        if not path.is_file() or path.stat().st_size < 32768:
+            return None
+    except OSError:
+        return None
+    if not (title or artist):
+        return None
+
+    try:
+        from shazamio import Shazam
+    except Exception:
+        _log_shazam_unavailable("shazamio not installed; skipping fingerprint verification.")
+        return None
+
+    try:
+        loop = asyncio.new_event_loop()
+        try:
+            shazam = Shazam()
+            try:
+                result = loop.run_until_complete(shazam.recognize(str(path)))
+            finally:
+                # shazamio keeps an aiohttp client open; release it on this loop.
+                try:
+                    loop.run_until_complete(shazam.close())
+                except Exception:
+                    pass
+        finally:
+            loop.close()
+    except Exception:
+        return None
+
+    if not isinstance(result, dict):
+        return None
+    matched = result.get("track") or {}
+    heard_title = str(matched.get("title") or "").strip()
+    heard_artist = str(matched.get("subtitle") or "").strip()
+    if not heard_title:
+        return None
+
+    if title and not titles_match(title, heard_title):
+        return False
+    if artist and heard_artist and not artists_match(artist, heard_artist):
+        return False
+    return True
+
+
 def download_song(track, outdir=None, filename_stem=None, playlist=None):
     artist = track.get("artist", "").strip()
     title = track.get("title", "").strip()
@@ -1446,13 +1711,23 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
 
             if result.returncode == 0 and final_mp3.exists():
                 actual = _audio_duration(final_mp3)
-                if _duration_ok(actual, expected_duration):
-                    return _done(final_mp3)
-                console.print(
-                    f"  [warning]Downloaded {actual:.0f}s vs expected "
-                    f"{float(expected_duration):.0f}s; rejecting and falling back.[/warning]"
-                )
-                final_mp3.unlink(missing_ok=True)
+                if not _duration_ok(actual, expected_duration):
+                    console.print(
+                        f"  [warning]Downloaded {actual:.0f}s vs expected "
+                        f"{float(expected_duration):.0f}s; rejecting and falling back.[/warning]"
+                    )
+                    final_mp3.unlink(missing_ok=True)
+                else:
+                    verdict = _verify_audio_identity(final_mp3, title, artist)
+                    if verdict is False:
+                        console.print(
+                            f"  [warning]JioSaavn audio does not match "
+                            f"{artist} - {title}; discarding and falling back.[/warning]"
+                        )
+                        final_mp3.unlink(missing_ok=True)
+                    else:
+                        _trim_and_update_duration(track, final_mp3, source="JioSaavn")
+                        return _done(final_mp3)
             else:
                 console.print("  [warning]JioSaavn download failed, falling back to yt-dlp[/warning]")
         except Exception as e:
@@ -1468,6 +1743,7 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
             "instrumental", "karaoke", "cover", "tribute", "made famous",
             "nightcore", "slowed", "reverb", "sped up", "speed up", "8d",
             "bass boosted", "acoustic", "live", "demo", "remix",
+            "b-side", "b side",
         )
         if marker not in (title or "").lower()
     ]
@@ -1531,6 +1807,14 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
     if final_mp3.exists():
         actual = _audio_duration(final_mp3)
         if _duration_ok(actual, expected_duration):
+            if _verify_audio_identity(final_mp3, title, artist) is False:
+                console.print(
+                    f"  [warning]YouTube audio does not match "
+                    f"{artist} - {title}; deleting.[/warning]"
+                )
+                final_mp3.unlink(missing_ok=True)
+                return None
+            _trim_and_update_duration(track, final_mp3, source="YouTube")
             _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
             return _done(final_mp3)
         console.print(
@@ -1545,6 +1829,14 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
         if final_mp3.exists():
             actual = _audio_duration(final_mp3)
             if _duration_ok(actual, expected_duration):
+                if _verify_audio_identity(final_mp3, title, artist) is False:
+                    console.print(
+                        f"  [warning]YouTube playlink audio does not match "
+                        f"{artist} - {title}; deleting.[/warning]"
+                    )
+                    final_mp3.unlink(missing_ok=True)
+                    return None
+                _trim_and_update_duration(track, final_mp3, source="YouTube")
                 _attach_ytdlp_thumbnail(track, final_mp3.parent, final_mp3.stem)
                 return _done(final_mp3)
             console.print(
@@ -1772,6 +2064,32 @@ def has_embedded_lyrics(file_path):
         return False
 
 
+def _read_embedded_lyrics(path):
+    """Non-empty embedded lyric strings for a library file ([] when none)."""
+    path = Path(path)
+    suffix = path.suffix.lower()
+    texts = []
+    try:
+        if suffix in (".m4a", ".mp4"):
+            for value in MP4(path).get("\xa9lyr") or []:
+                text = str(value).strip()
+                if text:
+                    texts.append(text)
+            return texts
+        for frame in ID3(path).getall("USLT"):
+            text = str(getattr(frame, "text", frame)).strip()
+            if text:
+                texts.append(text)
+    except Exception:
+        return []
+    return texts
+
+
+def _has_embedded_lrc(path):
+    """True when the file already carries synced LRC lyrics (2+ timed lines)."""
+    return any(_has_lrc_timestamps(text) for text in _read_embedded_lyrics(path))
+
+
 def _read_cover(url_or_path):
     """Bytes from an artwork URL, or from a local file yt-dlp wrote.
 
@@ -1796,6 +2114,25 @@ def _apply_lyrics_tag(audio, file_str, lyrics):
     else:
         audio.delall("USLT")
         audio.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
+
+
+def _write_lyrics_tag(path, lyrics):
+    """Embed lyrics into a library file; False when the tag can't be written."""
+    path = Path(path)
+    file_str = str(path).lower()
+    try:
+        audio = MP4(path) if file_str.endswith((".mp4", ".m4a")) else ID3(path)
+    except Exception:
+        return False
+    _apply_lyrics_tag(audio, file_str, lyrics)
+    try:
+        if file_str.endswith((".mp4", ".m4a")):
+            audio.save()
+        else:
+            audio.save(path)
+    except Exception:
+        return False
+    return True
 
 
 def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
@@ -1986,22 +2323,86 @@ def refresh_lyrics(title):
         console.print("  [dim]Lyrics not found.[/dim]")
         return False
 
-    file_str = str(path).lower()
-    try:
-        audio = MP4(path) if file_str.endswith((".mp4", ".m4a")) else ID3(path)
-    except Exception:
+    if not _write_lyrics_tag(path, lyrics):
         console.print("[danger]Could not load audio tags[/danger]")
         return False
-
-    _apply_lyrics_tag(audio, file_str, lyrics)
-    if file_str.endswith((".mp4", ".m4a")):
-        audio.save()
-    else:
-        audio.save(path)
 
     kind = "synced" if _has_lrc_timestamps(lyrics) else "plain"
     console.print(f"  [success]Embedded {kind} lyrics into {path.name}.[/success]")
     return True
+
+
+def refresh_all_lyrics(limit=0, dry_run=False):
+    """Upgrade every library track to synced LRC lyrics where LRCLIB has them.
+
+    Existing synced tags are never replaced, and a plain-text fetch is never
+    written: the pass only adds timestamps, so a second run is a no-op.
+    """
+    manifest = load_library()
+    updated = skipped = failed = 0
+    seen_paths = set()
+    candidates = 0
+
+    for record in manifest["tracks"].values():
+        raw_path = str(record.get("path") or "").strip()
+        path = MUSIC_DIR / raw_path if raw_path else None
+        if not path or not path.is_file():
+            skipped += 1
+            continue
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        if resolved in seen_paths:
+            continue
+        seen_paths.add(resolved)
+
+        if limit and candidates >= limit:
+            break
+        candidates += 1
+
+        title = record.get("title") or ""
+        artist = record.get("artist") or ""
+        label = f"{artist or '?'} - {title or path.stem}"
+
+        if _has_embedded_lrc(path):
+            console.print(f"  [dim]Synced lyrics already present:[/dim] {label}")
+            skipped += 1
+            continue
+
+        track = {
+            "title": title,
+            "artist": artist,
+            "album": record.get("album") or "",
+            "duration": record.get("duration") or _audio_duration(path),
+        }
+        lyrics = fetch_lyrics(track)
+        if not lyrics:
+            console.print(f"  [dim]No lyrics found:[/dim] {label}")
+            skipped += 1
+            continue
+        if not _has_lrc_timestamps(lyrics):
+            console.print(f"  [dim]Only plain lyrics available, keeping tag:[/dim] {label}")
+            skipped += 1
+            continue
+
+        if dry_run:
+            console.print(f"  [info]Would embed synced lyrics:[/info] {label}")
+            updated += 1
+            continue
+
+        if _write_lyrics_tag(path, lyrics):
+            console.print(f"  [success]Embedded synced lyrics:[/success] {label}")
+            updated += 1
+        else:
+            console.print(f"  [danger]Could not write lyrics:[/danger] {label}")
+            failed += 1
+
+    console.print(
+        f"[success]Lyrics refresh:[/success] updated={updated} skipped={skipped} "
+        f"failed={failed}" + (" [yellow](dry run)[/yellow]" if dry_run else "")
+    )
+    return {"updated": updated, "skipped": skipped, "failed": failed}
 
 
 def download_single_song(query, embed_lyrics=EMBED_LYRICS):
@@ -2849,7 +3250,7 @@ def main():
     parser.add_argument(
         "--limit",
         type=int,
-        default=DEFAULT_LIMIT,
+        default=None,
         help=f"Target number of tracks per playlist (default: {DEFAULT_LIMIT})"
     )
 
@@ -2909,6 +3310,12 @@ def main():
     )
 
     parser.add_argument(
+        "--refresh-all-lyrics",
+        action="store_true",
+        help="Upgrade every library track to synced LRC lyrics where available"
+    )
+
+    parser.add_argument(
         "--no-import",
         action="store_true",
         help="Do not run the iTunes import/dedupe after downloading"
@@ -2917,7 +3324,7 @@ def main():
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="For migrate/import/watch: report changes without writing or deleting"
+        help="For migrate/import/watch/refresh-all-lyrics: report changes without writing or deleting"
     )
 
     parser.add_argument(
@@ -2937,6 +3344,13 @@ def main():
 
     if args.refresh_lyrics:
         refresh_lyrics(args.refresh_lyrics)
+        return
+
+    if args.refresh_all_lyrics:
+        refresh_all_lyrics(
+            limit=args.limit if (args.limit or 0) > 0 else 0,
+            dry_run=args.dry_run,
+        )
         return
 
     if args.mode == "migrate":
@@ -2971,7 +3385,7 @@ def main():
         download_album(query, embed_lyrics=should_embed_lyrics)
         return
 
-    limit = args.limit
+    limit = args.limit if args.limit is not None else DEFAULT_LIMIT
 
     if args.mode == "playlist" and query:
         # Check if it's a URL

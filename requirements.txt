@@ -4,3 +4,6 @@ mutagen
 requests
 pydes
 pywin32; sys_platform == "win32"
+# Optional: Shazam fingerprint verification (verify_downloads). The pipeline
+# logs once and skips verification when this package is not installed.
+shazamio
