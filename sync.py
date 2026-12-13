@@ -1601,13 +1601,33 @@ def strip_lrc_timestamps(text):
     return normalize_lyrics("\n".join(lines))
 
 
+def _has_lrc_timestamps(text):
+    """True when at least two lines carry a real [mm:ss.xx] timing."""
+    if not text:
+        return False
+    timed_lines = 0
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        stripped = line.strip()
+        if _LRC_META_RE.match(stripped):
+            continue
+        if _LRC_TIME_RE.match(stripped):
+            timed_lines += 1
+            if timed_lines >= 2:
+                return True
+    return False
+
+
 def _extract_lrclib_lyrics(item):
     if not item or item.get("instrumental"):
         return None
+    synced = item.get("syncedLyrics")
+    if _has_lrc_timestamps(synced):
+        # Keep the timestamps so Ecoute can scroll them; do not strip LRC.
+        return synced
     plain = normalize_lyrics(item.get("plainLyrics"))
     if plain:
         return plain
-    return strip_lrc_timestamps(item.get("syncedLyrics"))
+    return strip_lrc_timestamps(synced)
 
 
 def _primary_artist(artist):
@@ -1769,6 +1789,15 @@ def _read_cover(url_or_path):
     return data
 
 
+def _apply_lyrics_tag(audio, file_str, lyrics):
+    """Write lyrics into an already-loaded MP3/MP4 tag object."""
+    if file_str.endswith(".mp4") or file_str.endswith(".m4a"):
+        audio["\xa9lyr"] = [lyrics]
+    else:
+        audio.delall("USLT")
+        audio.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
+
+
 def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
     cover_url = track.get("cover_url") or track.get("cover_url_fallback")
     lyrics = normalize_lyrics(track.get("lyrics"))
@@ -1808,7 +1837,7 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
         if track.get("disc_number"):
             audio["disk"] = [(int(track["disc_number"]), int(track.get("disc_count") or 0))]
         if lyrics:
-            audio["\xa9lyr"] = [lyrics]
+            _apply_lyrics_tag(audio, file_str, lyrics)
 
         key_value = track.get("_key") or track_key(track)
         audio["----:com.apple.iTunes:BRAINZPOD_KEY"] = [key_value.encode("utf-8")]
@@ -1877,8 +1906,7 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
         audio.add(TPOS(encoding=3, text=tpos_text))
 
     if lyrics:
-        audio.delall("USLT")
-        audio.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
+        _apply_lyrics_tag(audio, file_str, lyrics)
 
     key_value = track.get("_key") or track_key(track)
     audio.delall("TXXX:BRAINZPOD_KEY")
@@ -1901,6 +1929,80 @@ def embed_metadata(file_path, track, embed_lyrics=EMBED_LYRICS):
             print("Cover art failed:", e)
 
     audio.save(file_path)
+
+
+def _library_audio_files():
+    root = library_dir()
+    if not root.exists():
+        return []
+    return sorted(
+        p for p in root.rglob("*")
+        if p.is_file() and p.suffix.lower() in (".mp3", ".m4a", ".mp4")
+    )
+
+
+def _find_library_file_by_title(title):
+    """Path of an existing library file whose title matches exactly (case-insensitive)."""
+    wanted = (title or "").strip().casefold()
+    if not wanted:
+        return None
+    seen = set()
+    for record in load_library()["tracks"].values():
+        path = MUSIC_DIR / (record.get("path") or "")
+        if path in seen or not path.is_file():
+            continue
+        seen.add(path)
+        if (record.get("title") or "").strip().casefold() == wanted:
+            return path
+    for path in _library_audio_files():
+        if path in seen:
+            continue
+        tags = read_track_tags(path)
+        if (tags.get("title") or "").strip().casefold() == wanted:
+            return path
+    return None
+
+
+def refresh_lyrics(title):
+    """Re-fetch and re-embed lyrics for one existing library file, no download."""
+    path = _find_library_file_by_title(title)
+    if not path:
+        console.print(f"[danger]No library track titled '{title}'.[/danger]")
+        return False
+
+    tags = read_track_tags(path)
+    track = {
+        "title": tags.get("title") or title,
+        "artist": tags.get("artist") or "",
+        "album": tags.get("album") or "",
+        "duration": tags.get("duration") or 0,
+    }
+
+    console.print(
+        f"  [info]Fetching lyrics for {track['artist']} - {track['title']}...[/info]"
+    )
+    lyrics = fetch_lyrics(track)
+    if not lyrics:
+        console.print("  [dim]Lyrics not found.[/dim]")
+        return False
+
+    file_str = str(path).lower()
+    try:
+        audio = MP4(path) if file_str.endswith((".mp4", ".m4a")) else ID3(path)
+    except Exception:
+        console.print("[danger]Could not load audio tags[/danger]")
+        return False
+
+    _apply_lyrics_tag(audio, file_str, lyrics)
+    if file_str.endswith((".mp4", ".m4a")):
+        audio.save()
+    else:
+        audio.save(path)
+
+    kind = "synced" if _has_lrc_timestamps(lyrics) else "plain"
+    console.print(f"  [success]Embedded {kind} lyrics into {path.name}.[/success]")
+    return True
+
 
 def download_single_song(query, embed_lyrics=EMBED_LYRICS):
     track = {
@@ -2801,6 +2903,12 @@ def main():
     )
 
     parser.add_argument(
+        "--refresh-lyrics",
+        metavar="TITLE",
+        help="Re-fetch and re-embed lyrics for one existing library track (exact title)"
+    )
+
+    parser.add_argument(
         "--no-import",
         action="store_true",
         help="Do not run the iTunes import/dedupe after downloading"
@@ -2826,6 +2934,10 @@ def main():
 
     should_embed_lyrics = EMBED_LYRICS and not args.no_lyrics
     query = " ".join(args.query).strip()
+
+    if args.refresh_lyrics:
+        refresh_lyrics(args.refresh_lyrics)
+        return
 
     if args.mode == "migrate":
         migrate_library(dry_run=args.dry_run)
