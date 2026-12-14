@@ -107,6 +107,9 @@ EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
 # Fingerprint-check every download with Shazam. Off = trust source metadata.
 VERIFY_DOWNLOADS = bool(CONFIG.get("verify_downloads", True))
+# Wall-clock budget for a Shazam fingerprint check. A 503 storm on Shazam's
+# endpoint used to stall workers for ~12 minutes (20 retries x 60s backoff).
+SHAZAM_TIMEOUT = float(CONFIG.get("shazam_timeout", 8))
 # Prefer JioSaavn results flagged explicit_content == 1 over clean releases.
 PREFER_EXPLICIT = bool(CONFIG.get("prefer_explicit", True))
 
@@ -1667,6 +1670,20 @@ def _log_shazam_unavailable(message):
     console.print(f"  [dim]{message}[/dim]")
 
 
+def _make_shazam(Shazam):
+    """Build a Shazam client with a bounded retry policy when shazamio allows it."""
+    try:
+        from shazamio.client import HTTPClient
+        from aiohttp_retry import ExponentialRetry
+        client = HTTPClient(retry_options=ExponentialRetry(
+            attempts=2, start_timeout=0.5, max_timeout=2,
+            statuses={500, 502, 503, 504, 429},
+        ))
+        return Shazam(http_client=client)
+    except Exception:
+        return Shazam()
+
+
 def _verify_audio_identity(path, title, artist):
     """Fingerprint the file with Shazam: True/False, or None when it can't tell.
 
@@ -1695,13 +1712,23 @@ def _verify_audio_identity(path, title, artist):
     try:
         loop = asyncio.new_event_loop()
         try:
-            shazam = Shazam()
+            # shazamio defaults to 20 retries with 60s backoff (~12 min on a
+            # 503). Cap both the retry count and the whole recognition so a
+            # Shazam outage costs seconds, not minutes.
+            shazam = _make_shazam(Shazam)
             try:
-                result = loop.run_until_complete(shazam.recognize(str(path)))
+                result = loop.run_until_complete(
+                    asyncio.wait_for(shazam.recognize(str(path)),
+                                     timeout=SHAZAM_TIMEOUT))
+            except asyncio.TimeoutError:
+                _log_shazam_unavailable(
+                    f"Shazam verification timed out after {SHAZAM_TIMEOUT:.0f}s; skipping.")
+                return None
             finally:
                 # shazamio keeps an aiohttp client open; release it on this loop.
                 try:
-                    loop.run_until_complete(shazam.close())
+                    loop.run_until_complete(
+                        asyncio.wait_for(shazam.close(), timeout=2))
                 except Exception:
                     pass
         finally:

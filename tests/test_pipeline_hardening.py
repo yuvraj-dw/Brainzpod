@@ -326,6 +326,56 @@ def test_verify_audio_identity_returns_none_when_it_cannot_tell(tmp_path, monkey
     assert sync._verify_audio_identity(tmp_path / "nope.mp3", "Reptilia", "The Strokes") is None
 
 
+def test_verify_audio_identity_times_out_instead_of_hanging(tmp_path, monkeypatch):
+    import asyncio
+    import time
+
+    monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
+    monkeypatch.setattr(sync, "SHAZAM_TIMEOUT", 0.2)
+    path = _fingerprint_file(tmp_path)
+
+    class SlowShazam:
+        async def recognize(self, path):
+            await asyncio.sleep(30)
+            return {"track": {"title": "Reptilia", "subtitle": "The Strokes"}}
+
+        async def close(self):
+            return None
+
+    module = types.ModuleType("shazamio")
+    module.Shazam = SlowShazam
+    monkeypatch.setitem(sys.modules, "shazamio", module)
+
+    started = time.time()
+    assert sync._verify_audio_identity(path, "Reptilia", "The Strokes") is None
+    assert time.time() - started < 2
+
+
+def test_verify_audio_identity_bounds_shazam_retries(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
+    path = _fingerprint_file(tmp_path)
+    captured = {}
+
+    class FakeShazam:
+        def __init__(self, *args, **kwargs):
+            captured["kwargs"] = kwargs
+
+        async def recognize(self, path):
+            return {"track": {"title": "Reptilia", "subtitle": "The Strokes"}}
+
+        async def close(self):
+            return None
+
+    module = types.ModuleType("shazamio")
+    module.Shazam = FakeShazam
+    monkeypatch.setitem(sys.modules, "shazamio", module)
+
+    assert sync._verify_audio_identity(path, "Reptilia", "The Strokes") is True
+    if "http_client" in captured["kwargs"]:
+        attempts = captured["kwargs"]["http_client"].retry_options.attempts
+        assert attempts <= 3
+
+
 def test_download_song_deletes_mislabeled_audio_and_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
