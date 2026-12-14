@@ -957,7 +957,12 @@ class CommandWorker(QObject):
         self._cancelled = False
 
     def start(self):
-        argv = [sys.executable, "-u", str(SYNC_SCRIPT)] + [str(a) for a in self.args]
+        exe = Path(sys.executable)
+        if exe.name.lower() == "pythonw.exe":
+            console_python = exe.with_name("python.exe")
+            if console_python.is_file():
+                exe = console_python
+        argv = [str(exe), "-u", str(SYNC_SCRIPT)] + [str(a) for a in self.args]
         env = os.environ.copy()
         env.pop("NO_COLOR", None)
         env.update({

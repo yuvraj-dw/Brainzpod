@@ -110,6 +110,24 @@ HEADERS = {
     "Accept": "application/json",
 }
 
+# Hide consoles for ffmpeg / yt-dlp / tasklist when the app is launched with
+# pythonw. Without this Windows creates a console window per child process.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _get_with_retries(url, label="Request", **kwargs):
+    """GET with a few retries for transient TLS/connection failures."""
+    last_error = None
+    for attempt in range(3):
+        try:
+            return requests.get(url, **kwargs)
+        except requests.exceptions.RequestException as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.8 * (attempt + 1))
+    print(f"{label} failed:", last_error)
+    return None
+
 
 def sanitize(name):
     return re.sub(r'[\\/*?:"<>|]', "", name)
@@ -428,7 +446,8 @@ def get_lastfm_weekly_tracks(limit=20):
 def get_youtube_tracks(url):
     console.print(f"  [info]Parsing YouTube Playlist:[/info] {url}")
     cmd = [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--dump-json", url]
-    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore")
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                            errors="ignore", creationflags=_NO_WINDOW)
     
     if result.returncode != 0:
         console.print("[danger]Failed to fetch YouTube playlist[/danger]")
@@ -1050,9 +1069,12 @@ def search_jiosaavn(query, expected_artist="", expected_title="", expected_durat
         "_format": "json",
         "_marker": 0
     }
-    headers = {"User-Agent": "Mozilla/5.0"}
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=20)
+        r = _get_with_retries(url, label="JioSaavn search", params=params,
+                              headers=headers, timeout=20)
+        if r is None:
+            return None
         if r.status_code == 200:
             data = r.json()
             results = data.get("results", [])
@@ -1417,6 +1439,7 @@ def _detect_leading_silence(path):
             encoding="utf-8",
             errors="ignore",
             timeout=120,
+            creationflags=_NO_WINDOW,
         )
     except Exception:
         return 0.0
@@ -1532,6 +1555,7 @@ def _trim_leading_silence(path):
             encoding="utf-8",
             errors="ignore",
             timeout=180,
+            creationflags=_NO_WINDOW,
         )
     except Exception:
         tmp.unlink(missing_ok=True)
@@ -1737,7 +1761,8 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
-                errors="ignore"
+                errors="ignore",
+                creationflags=_NO_WINDOW,
             )
 
             if result.returncode == 0 and final_mp3.exists():
@@ -1827,6 +1852,7 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
             text=True,
             encoding="utf-8",
             errors="ignore",
+            creationflags=_NO_WINDOW,
         )
 
     yt_query = f"{title} {artist} official audio" if (artist and artist.lower() not in title.lower()) else f"{title} official audio"
@@ -2941,6 +2967,7 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
                     capture_output=True,
                     text=True,
                     timeout=10,
+                    creationflags=_NO_WINDOW,
                 ).stdout.lower()
                 if "itunes.exe" not in listing:
                     return {"error": "iTunes is not running"}
