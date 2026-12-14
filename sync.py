@@ -13,7 +13,14 @@ import subprocess
 from pathlib import Path
 from urllib.parse import quote, quote_plus, unquote_plus, urlparse
 import sys
-sys.stdout.reconfigure(encoding="utf-8")
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+try:
+    sys.stdout.reconfigure(encoding="utf-8")
+except (AttributeError, ValueError):
+    pass
 import argparse
 import itertools
 from rich.console import Console
@@ -22,12 +29,21 @@ from rich.panel import Panel
 from rich.theme import Theme
 from rich.table import Table
 
-console = Console(theme=Theme({
-    "info": "cyan",
-    "warning": "yellow",
-    "danger": "bold red",
-    "success": "bold green"
-}))
+GUI_MODE = bool(os.environ.get("BRAINZPOD_GUI"))
+
+console = Console(
+    theme=Theme({
+        "info": "cyan",
+        "warning": "yellow",
+        "danger": "bold red",
+        "success": "bold green"
+    }),
+    # The desktop app reads ANSI from a pipe; without this Rich would pick the
+    # legacy Windows console renderer and emit plain text.
+    force_terminal=True if GUI_MODE else None,
+    color_system="truecolor" if GUI_MODE else None,
+    legacy_windows=False if GUI_MODE else None,
+)
 
 from mutagen.id3 import (
     ID3,
@@ -3245,6 +3261,73 @@ def watch_library(interval=300, dry_run=False):
             break
 
 
+def _station_playlists_from_args(args, limit):
+    """Build a playlist list from every station flag that was passed.
+
+    The interactive menu lets people pick several stations at once; the CLI
+    flags follow the same model, so ``--mix --neighbours`` runs both.
+    """
+    playlists = []
+    stations = (
+        (args.weekly, STATION_TITLES["weekly"], "weekly", get_lastfm_weekly_tracks),
+        (args.mix, STATION_TITLES["mix"], "mix", get_lastfm_mix),
+        (args.neighbours, STATION_TITLES["neighbours"], "neighbours", get_lastfm_neighbours),
+        (args.library, STATION_TITLES["library"], "library", get_lastfm_library),
+        (args.obsessions, STATION_TITLES["obsessions"], "obsessions", get_lastfm_obsessions),
+        (args.recommendations, STATION_TITLES["recommendations"], "recommendations", get_lastfm_recommendations),
+    )
+    for enabled, title, playlist_id, fetch in stations:
+        if enabled:
+            playlists.append({
+                "title": title,
+                "id": playlist_id,
+                "fetch": lambda f=fetch: f(limit=limit),
+            })
+
+    if args.artist:
+        artist_name = args.artist.strip()
+        if artist_name:
+            playlists.append({
+                "title": f"Artist Radio - {artist_name}",
+                "id": "artist_radio",
+                "fetch": lambda a=artist_name: get_lastfm_artist_radio(a, limit=limit),
+            })
+    return playlists
+
+
+def _fetch_url_playlists(urls, limit):
+    """Parse one or more playlist URLs into download-ready playlists."""
+    playlists = []
+    used_titles = {}
+    for url in urls:
+        lower = url.lower()
+        if "youtube.com" in lower or "youtu.be" in lower:
+            playlist_title, tracks = get_youtube_tracks(url)
+        elif "apple.com" in lower:
+            playlist_title, tracks = get_apple_music_tracks(url)
+        elif "spotify.com" in lower:
+            playlist_title, tracks = get_spotify_tracks(url)
+        elif "jiosaavn.com" in lower:
+            playlist_title, tracks = get_jiosaavn_tracks(url)
+        elif "last.fm" in lower:
+            playlist_title, tracks = get_lastfm_url_tracks(url, limit=limit)
+        else:
+            console.print("[danger]Unsupported platform URL:[/danger] " + url)
+            continue
+
+        if not tracks:
+            console.print(f"[warning]No tracks found in:[/warning] {url}")
+            continue
+
+        count = used_titles.get(playlist_title, 0) + 1
+        used_titles[playlist_title] = count
+        if count > 1:
+            playlist_title = f"{playlist_title} ({count})"
+
+        playlists.append({"title": playlist_title, "id": "url", "tracks": tracks})
+    return playlists
+
+
 def main():
     global AUTO_IMPORT_ITUNES
     parser = argparse.ArgumentParser(description="BrainzPod Music Downloader & Last.fm Playlist Generator")
@@ -3349,6 +3432,14 @@ def main():
         help="Seconds between watch passes (default: 300)"
     )
 
+    parser.add_argument(
+        "--playlist-url",
+        action="append",
+        default=[],
+        metavar="URL",
+        help="Playlist URL to import; repeat for several (YouTube, Spotify, Apple Music, JioSaavn, Last.fm)"
+    )
+
     args = parser.parse_args()
 
     if args.no_import:
@@ -3402,50 +3493,25 @@ def main():
 
     limit = args.limit if args.limit is not None else DEFAULT_LIMIT
 
-    if args.mode == "playlist" and query:
-        # Check if it's a URL
-        if "http" in query:
-            url = query
-            if "youtube.com" in url or "youtu.be" in url:
-                playlist_title, tracks = get_youtube_tracks(url)
-            elif "apple.com" in url:
-                playlist_title, tracks = get_apple_music_tracks(url)
-            elif "spotify.com" in url:
-                playlist_title, tracks = get_spotify_tracks(url)
-            elif "jiosaavn.com" in url:
-                playlist_title, tracks = get_jiosaavn_tracks(url)
-            elif "last.fm" in url:
-                playlist_title, tracks = get_lastfm_url_tracks(url, limit=limit)
-            else:
-                print("Unsupported platform URL")
+    if args.mode == "playlist" and (query or args.playlist_url):
+        urls = []
+        for raw in list(args.playlist_url) + list(args.query):
+            url = raw.strip()
+            if url.lower().startswith(("http://", "https://")) and url not in urls:
+                urls.append(url)
+        if urls:
+            playlists = _fetch_url_playlists(urls, limit)
+            if not playlists:
                 return
-
-            if not tracks:
-                print("No tracks found in the playlist.")
-                return
-
-            playlists = [{"title": playlist_title, "id": "url", "tracks": tracks}]
-        else:
+        elif query:
             print("To sync a specific playlist URL, use: py sync.py playlist <url>")
             return
+        else:
+            playlists = []
 
     elif args.weekly or args.mix or args.neighbours or args.library or args.obsessions or args.recommendations or args.artist:
-        # Optional CLI flags for unattended/direct execution
-        if args.artist:
-            artist_name = args.artist.strip()
-            playlists = [{"title": f"Artist Radio - {artist_name}", "id": "artist_radio", "fetch": lambda a=artist_name: get_lastfm_artist_radio(a, limit=limit)}]
-        elif args.weekly:
-            playlists = [{"title": STATION_TITLES["weekly"], "id": "weekly", "fetch": lambda: get_lastfm_weekly_tracks(limit=limit)}]
-        elif args.mix:
-            playlists = [{"title": STATION_TITLES["mix"], "id": "mix", "fetch": lambda: get_lastfm_mix(limit=limit)}]
-        elif args.neighbours:
-            playlists = [{"title": STATION_TITLES["neighbours"], "id": "neighbours", "fetch": lambda: get_lastfm_neighbours(limit=limit)}]
-        elif args.library:
-            playlists = [{"title": STATION_TITLES["library"], "id": "library", "fetch": lambda: get_lastfm_library(limit=limit)}]
-        elif args.obsessions:
-            playlists = [{"title": STATION_TITLES["obsessions"], "id": "obsessions", "fetch": lambda: get_lastfm_obsessions(limit=limit)}]
-        else:
-            playlists = [{"title": STATION_TITLES["recommendations"], "id": "recommendations", "fetch": lambda: get_lastfm_recommendations(limit=limit)}]
+        # Unattended flags: any number of stations can be selected at once.
+        playlists = _station_playlists_from_args(args, limit)
 
     else:
         # Interactive Last.fm Playlist Menu

@@ -1,4 +1,5 @@
 import json
+import types
 from pathlib import Path
 
 import library_manager as lm
@@ -34,7 +35,7 @@ def _write_library(tmp_path):
     return tracks
 
 
-def test_prune_archives_and_restores(tmp_path, monkeypatch):
+def test_prune_deletes_permanently(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     _write_library(tmp_path)
 
@@ -42,26 +43,59 @@ def test_prune_archives_and_restores(tmp_path, monkeypatch):
     plan = lm.plan_prune(lib, playlists, ["Artist|Album A"], ["Keep.json"])
 
     assert {item["key"] for item in plan["kept"]} == {"a", "b"}
-    assert [item["key"] for item in plan["moved"]] == ["c"]
+    assert [item["key"] for item in plan["deleted"]] == ["c"]
+    assert plan["retired_playlists"] == ["Other.json"]
 
     report = lm.execute_prune(lib, playlists, plan, itunes=False)
-    archive = Path(report["archive"])
 
-    assert len(report["moved"]) == 1
+    assert len(report["deleted"]) == 1
     assert not (tmp_path / "Library" / "Artist" / "Album C" / "01 - C.mp3").exists()
-    assert (archive / "Library" / "Artist" / "Album C" / "01 - C.mp3").is_file()
+    assert not (tmp_path / "Library" / "Artist" / "Album C").exists()
+    assert (tmp_path / "Library" / "Artist" / "Album A" / "01 - A.mp3").is_file()
+
+    # No archive is created anywhere.
+    assert not any(path.name.startswith("_Archive_") for path in tmp_path.iterdir())
+
     assert (tmp_path / "Playlists" / "Keep.json").is_file()
     assert not (tmp_path / "Playlists" / "Other.json").exists()
-    assert (archive / "Playlists" / "Other.json").is_file()
 
     pruned = json.loads((tmp_path / "Manifest" / "library.json").read_text(encoding="utf-8"))
     assert set(pruned["tracks"]) == {"a", "b"}
     keep = json.loads((tmp_path / "Playlists" / "Keep.json").read_text(encoding="utf-8"))
     assert keep["tracks"] == ["b"]
 
-    result = lm.restore_archive(report["archive"], itunes=False)
-    assert result["restored"] == 1
-    assert (tmp_path / "Library" / "Artist" / "Album C" / "01 - C.mp3").is_file()
 
-    restored = json.loads((tmp_path / "Manifest" / "library.json").read_text(encoding="utf-8"))
-    assert set(restored["tracks"]) == {"a", "b", "c"}
+def test_orphan_cover_art_is_removed(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    _write_library(tmp_path)
+    cover = tmp_path / "Library" / "Artist" / "Album C" / "cover.jpg"
+    cover.write_bytes(b"image")
+
+    lib, playlists = lm.load_state()
+    plan = lm.plan_prune(lib, playlists, ["Artist|Album A"], ["Keep.json"])
+    lm.execute_prune(lib, playlists, plan, itunes=False)
+
+    assert not cover.exists()
+    assert not cover.parent.exists()
+
+
+def _station_args(**overrides):
+    args = types.SimpleNamespace(
+        weekly=False, mix=False, neighbours=False, library=False,
+        obsessions=False, recommendations=False, artist=None,
+    )
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
+
+
+def test_station_flags_build_one_playlist_per_flag(monkeypatch):
+    args = _station_args(mix=True, neighbours=True, artist="Radiohead")
+    playlists = sync._station_playlists_from_args(args, limit=7)
+
+    assert [item["id"] for item in playlists] == ["mix", "neighbours", "artist_radio"]
+    assert playlists[-1]["title"] == "Artist Radio - Radiohead"
+
+
+def test_no_station_flags_builds_nothing():
+    assert sync._station_playlists_from_args(_station_args(), limit=5) == []

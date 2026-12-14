@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """BrainzPod Library Manager.
 
-Prune the canonical library while keeping chosen albums and playlists, archive
-everything else instead of deleting it, update the manifest, retire other
-playlists, and optionally clean stale entries from iTunes.
+Keep chosen albums and playlists, permanently delete everything else, update the
+manifest, retire other playlists, and optionally clean stale entries from
+iTunes. There is no archive: pruning is final.
 
 CLI examples:
   python library_manager.py --list
   python library_manager.py --dry-run --keep-album "Muse|Black Holes and Revelations" \
-      --keep-playlist "16×2=8.json"
+      --keep-playlist "16x2=8.json"
   python library_manager.py --prune --itunes --keep-album "Muse|Black Holes and Revelations" \
-      --keep-playlist "16×2=8.json"
-  python library_manager.py --restore "Music/_Archive_2026-12-13_120000"
+      --keep-playlist "16x2=8.json"
 """
 
 from __future__ import annotations
@@ -19,16 +18,14 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
-import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 
 import sync
 
-ARCHIVE_PREFIX = "_Archive_"
 ALBUM_SEP = "|"
+AUDIO_SUFFIXES = {".mp3", ".m4a", ".mp4", ".aac", ".flac", ".wav", ".aiff"}
 
 
 # ---------------------------------------------------------------------------
@@ -146,13 +143,13 @@ def plan_prune(lib, playlists, keep_album_texts, keep_playlist_texts):
                 warnings.append(f"Playlist {filename} references a track not in the library: {key}")
 
     if not keep_keys:
-        raise ValueError("Nothing would be kept; refusing to prune the whole library.")
+        raise ValueError("Nothing would be kept; refusing to delete the whole library.")
 
     tracks = lib.get("tracks", {})
     kept = []
-    moved = []
+    deleted = []
     missing = []
-    moved_bytes = 0
+    deleted_bytes = 0
     for key, record in tracks.items():
         path = sync.MUSIC_DIR / (record.get("path") or "")
         entry = {
@@ -168,10 +165,10 @@ def plan_prune(lib, playlists, keep_album_texts, keep_playlist_texts):
             missing.append(entry)
         else:
             try:
-                moved_bytes += path.stat().st_size
+                deleted_bytes += path.stat().st_size
             except OSError:
                 pass
-            moved.append(entry)
+            deleted.append(entry)
 
     return {
         "keep_album_texts": list(keep_album_texts),
@@ -180,22 +177,14 @@ def plan_prune(lib, playlists, keep_album_texts, keep_playlist_texts):
         "kept_playlists": kept_playlists,
         "keep_keys": sorted(keep_keys),
         "kept": kept,
-        "moved": moved,
+        "deleted": deleted,
         "missing": missing,
-        "moved_bytes": moved_bytes,
+        "deleted_bytes": deleted_bytes,
+        "retired_playlists": sorted(
+            name for name in playlists if name not in set(kept_playlists)
+        ),
         "warnings": warnings,
     }
-
-
-def _archive_path():
-    stamp = time.strftime("%Y-%m-%d_%H%M%S")
-    base = sync.MUSIC_DIR / f"{ARCHIVE_PREFIX}{stamp}"
-    candidate = base
-    n = 1
-    while candidate.exists():
-        n += 1
-        candidate = sync.MUSIC_DIR / f"{ARCHIVE_PREFIX}{stamp}_{n}"
-    return candidate
 
 
 def _write_json(path, data):
@@ -222,71 +211,59 @@ def _record_json(key, record):
 # ---------------------------------------------------------------------------
 
 def execute_prune(lib, playlists, plan, itunes=False):
-    archive = _archive_path()
-    archive_library = archive / "Library"
-    archive_manifest = archive / "Manifest"
-    archive_playlists = archive / "Playlists"
-    archive_manifest.mkdir(parents=True, exist_ok=True)
-    archive_playlists.mkdir(parents=True, exist_ok=True)
-
-    # Backups first: the manifest and every playlist.
-    manifest_path = sync.manifest_path()
-    if manifest_path.is_file():
-        shutil.copy2(manifest_path, archive_manifest / manifest_path.name)
-    for filename, data in playlists.items():
-        shutil.copy2(data["path"], archive_playlists / filename)
-
+    """Delete every non-kept track permanently and prune the manifest."""
     report = {
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "archive": str(archive),
         "keep_albums": plan["matched_albums"],
         "keep_playlists": plan["kept_playlists"],
         "kept": [],
-        "moved": [],
+        "deleted": [],
+        "deleted_bytes": 0,
         "missing": [],
+        "errors": [],
         "warnings": list(plan["warnings"]),
         "itunes": None,
     }
 
-    # Keep a full record of what stays, for restore/audit.
-    kept_records = []
-    for key in plan["keep_keys"]:
-        record = lib.get("tracks", {}).get(key)
-        if record:
-            kept_records.append(_record_json(key, record))
-    report["kept"] = kept_records
+    report["kept"] = [
+        _record_json(key, lib["tracks"][key])
+        for key in plan["keep_keys"]
+        if key in lib.get("tracks", {})
+    ]
 
-    # Move non-kept files into the archive, preserving the relative path.
-    for key in [item["key"] for item in plan["moved"]]:
+    # Delete non-kept files. A file that cannot be removed keeps its manifest
+    # entry so the library never points at a track that is still on disk.
+    for key in [item["key"] for item in plan["deleted"]]:
         record = lib.get("tracks", {}).get(key)
         if not record:
             continue
-        rel = Path(record.get("path") or "")
-        source = sync.MUSIC_DIR / rel
-        # Record paths already start with "Library/", so archive/Library/<rel>
-        # would duplicate the folder. Keep one Library level.
-        dest = archive / rel if rel.parts and rel.parts[0].lower() == "library" else archive_library / rel
-        if not source.is_file():
+        path = sync.MUSIC_DIR / (record.get("path") or "")
+        if not path.is_file():
             report["missing"].append(_record_json(key, record))
-            lib.get("tracks", {}).pop(key, None)
+            lib["tracks"].pop(key, None)
             continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(dest))
-        report["moved"].append({
-            **_record_json(key, record),
-            "archive_path": str(dest),
-        })
-        lib.get("tracks", {}).pop(key, None)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = 0
+        try:
+            path.unlink()
+        except OSError as exc:
+            error = {"path": str(path), "error": str(exc), **_record_json(key, record)}
+            report["errors"].append(error)
+            continue
+        report["deleted"].append(_record_json(key, record))
+        report["deleted_bytes"] += size
+        lib["tracks"].pop(key, None)
 
-    # Remove any records that were already missing.
+    # Records whose files were already gone.
     for item in plan["missing"]:
         lib.get("tracks", {}).pop(item["key"], None)
         report["missing"].append(item)
 
-    # Save the pruned manifest.
     sync.save_library(lib)
 
-    # Keep selected playlists, retired playlists go to the archive.
+    # Keep selected playlists (pruned to surviving tracks); delete the rest.
     kept_playlist_files = set(plan["kept_playlists"])
     for filename, data in list(playlists.items()):
         path = data["path"]
@@ -296,29 +273,21 @@ def execute_prune(lib, playlists, plan, itunes=False):
         else:
             try:
                 path.unlink()
-            except OSError:
-                pass
+            except OSError as exc:
+                report["errors"].append({"path": str(path), "error": str(exc)})
 
-    # Move leftover non-audio files (orphan covers) from folders with no audio,
-    # then remove empty folders.
-    audio_suffixes = {".mp3", ".m4a", ".mp4", ".aac", ".flac", ".wav", ".aiff"}
+    # Delete leftover cover art in folders that no longer hold audio, then
+    # remove the empty folders themselves.
     root = sync.library_dir()
-    for dirpath, dirnames, filenames in os.walk(root, topdown=False):
+    for dirpath, _dirnames, filenames in os.walk(root, topdown=False):
         folder = Path(dirpath)
         if folder == root:
             continue
-        has_audio = any((folder / name).suffix.lower() in audio_suffixes for name in filenames)
+        has_audio = any((folder / name).suffix.lower() in AUDIO_SUFFIXES for name in filenames)
         if not has_audio:
             for name in filenames:
-                source = folder / name
                 try:
-                    rel = source.relative_to(sync.MUSIC_DIR)
-                except ValueError:
-                    rel = Path("Orphans") / name
-                dest = archive / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    shutil.move(str(source), str(dest))
+                    (folder / name).unlink()
                 except OSError:
                     pass
         try:
@@ -335,72 +304,7 @@ def execute_prune(lib, playlists, plan, itunes=False):
             result = {"error": str(exc)}
         report["itunes"] = result
 
-    _write_json(archive / "prune_report.json", report)
     return report
-
-
-# ---------------------------------------------------------------------------
-# Restore
-# ---------------------------------------------------------------------------
-
-def restore_archive(archive_text, itunes=False):
-    archive = Path(archive_text)
-    if not archive.is_absolute():
-        archive = (sync.MUSIC_DIR / archive).resolve()
-    report_path = archive / "prune_report.json"
-    if not report_path.is_file():
-        raise ValueError(f"No prune_report.json in {archive}")
-
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    lib = sync.load_library()
-    restored = 0
-    skipped = 0
-
-    for item in report.get("moved", []):
-        rel = Path(item.get("path") or "")
-        source = archive / rel
-        if not source.is_file():
-            source = archive / "Library" / rel
-        dest = sync.MUSIC_DIR / rel
-        if not source.is_file():
-            continue
-        if dest.exists():
-            skipped += 1
-            continue
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(source), str(dest))
-        key = item.get("key")
-        if key:
-            lib.setdefault("tracks", {})[key] = {
-                "path": item.get("path"),
-                "title": item.get("title"),
-                "artist": item.get("artist"),
-                "album": item.get("album"),
-                "duration": item.get("duration"),
-                "itunes_persistent_id": item.get("itunes_persistent_id"),
-            }
-        restored += 1
-
-    sync.save_library(lib)
-
-    # Playlists are restored beside the current ones; don't overwrite a live file.
-    backup_dir = archive / "Playlists"
-    if backup_dir.is_dir():
-        target_dir = sync.playlists_dir()
-        target_dir.mkdir(parents=True, exist_ok=True)
-        for path in backup_dir.glob("*.json"):
-            dest = target_dir / path.name
-            if dest.exists():
-                dest = target_dir / f"{path.stem}.restored.json"
-            shutil.copy2(path, dest)
-
-    result = {"restored": restored, "skipped": skipped, "itunes": None}
-    if itunes:
-        try:
-            result["itunes"] = sync.import_to_itunes(delete_duplicates=True)
-        except Exception as exc:
-            result["itunes"] = {"error": str(exc)}
-    return result
 
 
 # ---------------------------------------------------------------------------
@@ -420,13 +324,15 @@ def _print_plan(plan):
     print(f'Keep albums: {", ".join(plan["matched_albums"]) or "(none)"}')
     print(f'Keep playlists: {", ".join(plan["kept_playlists"]) or "(none)"}')
     print(f'Kept tracks: {len(plan["kept"])}')
-    print(f'Move to archive: {len(plan["moved"])} files, {plan["moved_bytes"] / (1024 * 1024):.1f} MB')
+    print(f'Delete permanently: {len(plan["deleted"])} files, '
+          f'{plan["deleted_bytes"] / (1024 * 1024):.1f} MB')
     print(f'Missing files: {len(plan["missing"])}')
+    print(f'Retire playlists: {", ".join(plan["retired_playlists"]) or "(none)"}')
     for warning in plan["warnings"]:
         print(f"WARNING: {warning}")
-    if plan["moved"]:
-        print("\nFirst files to move:")
-        for item in plan["moved"][:25]:
+    if plan["deleted"]:
+        print("\nFirst files to delete:")
+        for item in plan["deleted"][:25]:
             print(f'  {item["artist"]} — {item["title"]}')
 
 
@@ -435,28 +341,12 @@ def main(argv=None):
     parser.add_argument("--list", action="store_true", help="List albums and playlists")
     parser.add_argument("--keep-album", action="append", default=[], metavar="ARTIST|ALBUM")
     parser.add_argument("--keep-playlist", action="append", default=[], metavar="NAME")
-    parser.add_argument("--dry-run", action="store_true", help="Show the plan without moving anything")
-    parser.add_argument("--prune", action="store_true", help="Move non-kept tracks to the archive")
+    parser.add_argument("--dry-run", action="store_true", help="Show the plan without deleting anything")
+    parser.add_argument("--prune", action="store_true", help="Permanently delete non-kept tracks")
     parser.add_argument("--itunes", action="store_true", help="Run iTunes import/cleanup after pruning")
-    parser.add_argument("--restore", metavar="ARCHIVE", help="Restore a previous archive")
-    parser.add_argument("--gui", action="store_true", help="Open the graphical manager")
     args = parser.parse_args(argv)
 
-    if args.gui:
-        try:
-            from library_manager_gui import run_gui
-        except Exception as exc:
-            print(f"GUI unavailable: {exc}")
-            return 2
-        run_gui()
-        return 0
-
     lib, playlists = load_state()
-
-    if args.restore:
-        result = restore_archive(args.restore, itunes=args.itunes)
-        print(json.dumps(result, indent=2))
-        return 0
 
     if args.list or not (args.keep_album or args.keep_playlist):
         _print_catalog(lib, playlists)
@@ -469,12 +359,12 @@ def main(argv=None):
 
     if args.prune and not args.dry_run:
         report = execute_prune(lib, playlists, plan, itunes=args.itunes)
-        print(f'\nArchived to: {report["archive"]}')
-        print(f'Kept: {len(report["kept"])}  Moved: {len(report["moved"])}  Missing: {len(report["missing"])}')
+        print(f'\nKept: {len(report["kept"])}  Deleted: {len(report["deleted"])}  '
+              f'Missing: {len(report["missing"])}  Errors: {len(report["errors"])}')
         if report.get("itunes") is not None:
             print(f'iTunes: {json.dumps(report["itunes"])[:500]}')
     elif not args.dry_run:
-        print("\nDry run only. Pass --prune to execute.")
+        print("\nDry run only. Pass --prune to delete permanently.")
     return 0
 
 

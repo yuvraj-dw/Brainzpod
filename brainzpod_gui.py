@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""BrainzPod - single desktop app.
+"""BrainzPod - one Apple-styled desktop app for the whole toolchain.
 
-Tabs:
-  Download    run ``sync.py song|album`` without touching a console
-  Playlists   run the non-interactive Last.fm station commands
-  Library     prune the canonical library, archive, and restore
-  Settings    edit config.json (unknown keys and secrets preserved)
-  Log         shared read-only output from every tab
+Pages:
+  Download    a song or an album
+  Playlists   several Last.fm stations at once, or playlist links from
+              YouTube / Spotify / Apple Music / JioSaavn / Last.fm
+  Library     keep albums and playlists, permanently delete the rest
+  Tools       iTunes import, migrate, dry run, watch folder
+  Settings    config.json (unknown keys and secrets preserved)
+  Activity    live, colourised output from every command
 
 Only Tkinter/ttk from the standard library is used. Importing this module has
 no side effects; ``run_app()`` opens the window.
@@ -14,6 +16,7 @@ no side effects; ``run_app()`` opens the window.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import queue
@@ -24,59 +27,377 @@ import threading
 import time
 import tkinter as tk
 import traceback
+from dataclasses import dataclass
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, font as tkfont, messagebox
+from tkinter import ttk
 
 PROJECT_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = PROJECT_DIR / "config.json"
 SYNC_SCRIPT = PROJECT_DIR / "sync.py"
 
+APP_NAME = "BrainzPod"
+APP_TAGLINE = "Music library"
+APP_VERSION = "1.0"
+
 # ---------------------------------------------------------------------------
-# Palette / fonts
+# Theme tokens
 # ---------------------------------------------------------------------------
-BG = "#1c1e22"
-PANEL = "#24272d"
-PANEL_HI = "#2d3138"
-FIELD_BG = "#1a1c20"
-FG = "#d9dbe0"
-MUTED = "#98a0ab"
-ACCENT = "#58a6ff"
-ACCENT_BG = "#1f6feb"
-ACCENT_BG_HI = "#2f81f7"
-SELECT_BG = "#2f5f9e"
-LOG_BG = "#15171a"
-BORDER = "#34383f"
-OK_COLOR = "#7ee787"
-WARN_COLOR = "#e3b341"
-ERR_COLOR = "#ff7b72"
+@dataclass(frozen=True)
+class Theme:
+    name: str
+    bg: str
+    sidebar: str
+    card: str
+    card_alt: str
+    field: str
+    field_border: str
+    border: str
+    text: str
+    text2: str
+    text3: str
+    sep: str
+    accent: str
+    accent_text: str
+    accent_soft: str
+    accent_hover: str
+    accent_pressed: str
+    on_accent: str
+    green: str
+    orange: str
+    red: str
+    red_soft: str
+    log_bg: str
+    log_text: str
+    button: str
+    button_hover: str
+    button_pressed: str
 
-UI_FONT = ("Segoe UI", 9)
-UI_FONT_H1 = ("Segoe UI", 14, "bold")
-UI_FONT_H2 = ("Segoe UI", 10, "bold")
-UI_FONT_MINI = ("Segoe UI", 8)
-MONO_FONT = ("Consolas", 9)
 
-ANSI_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
+LIGHT = Theme(
+    name="light",
+    bg="#F5F5F7",
+    sidebar="#ECECEE",
+    card="#FFFFFF",
+    card_alt="#F5F5F7",
+    field="#FFFFFF",
+    field_border="#D2D2D7",
+    border="#E3E3E6",
+    text="#1D1D1F",
+    text2="#6E6E73",
+    text3="#8E8E93",
+    sep="#E5E5EA",
+    accent="#0071E3",
+    accent_text="#0066CC",
+    accent_soft="#E8F1FD",
+    accent_hover="#0077ED",
+    accent_pressed="#0062C4",
+    on_accent="#FFFFFF",
+    green="#248A3D",
+    orange="#B25000",
+    red="#D70015",
+    red_soft="#FDECEC",
+    log_bg="#1C1C1E",
+    log_text="#E5E5E7",
+    button="#FFFFFF",
+    button_hover="#F2F2F4",
+    button_pressed="#E8E8EA",
+)
 
-LOG_MAX_LINES = 6000
-LOG_TRIM_LINES = 2000
+DARK = Theme(
+    name="dark",
+    bg="#1C1C1E",
+    sidebar="#232325",
+    card="#2C2C2E",
+    card_alt="#242426",
+    field="#1C1C1E",
+    field_border="#3A3A3C",
+    border="#3A3A3C",
+    text="#F5F5F7",
+    text2="#A1A1A6",
+    text3="#8E8E93",
+    sep="#38383A",
+    accent="#0A84FF",
+    accent_text="#409CFF",
+    accent_soft="#12304F",
+    accent_hover="#2494FF",
+    accent_pressed="#0070D8",
+    on_accent="#FFFFFF",
+    green="#30D158",
+    orange="#FF9F0A",
+    red="#FF8A80",
+    red_soft="#3A1D1C",
+    log_bg="#111113",
+    log_text="#E5E5E7",
+    button="#3A3A3C",
+    button_hover="#444446",
+    button_pressed="#333335",
+)
 
 STATIONS = [
-    ("Weekly", "--weekly"),
-    ("Mix", "--mix"),
-    ("Neighbours", "--neighbours"),
-    ("Recommendations", "--recommendations"),
-    ("Library rotation", "--library"),
-    ("Obsessions", "--obsessions"),
+    ("weekly", "Weekly Chart", "Your week's top tracks", "--weekly"),
+    ("mix", "Mix", "Favourites plus new finds", "--mix"),
+    ("neighbours", "Neighbours", "Similar listeners' tracks", "--neighbours"),
+    ("recommendations", "Recommendations", "Personalised picks", "--recommendations"),
+    ("library", "Library Rotation", "From your Last.fm library", "--library"),
+    ("obsessions", "Obsessions", "Tracks you marked as obsessions", "--obsessions"),
 ]
 
-PREVIEW_TRACK_LIMIT = 30
-MAX_LISTED_LINES = 12
+SUPPORTED_HOSTS = (
+    "youtube.com",
+    "youtu.be",
+    "spotify.com",
+    "music.apple.com",
+    "apple.com",
+    "jiosaavn.com",
+    "last.fm",
+)
+
+FALLBACK_ICONS = {
+    "download": "↓",
+    "playlists": "♫",
+    "library": "▤",
+    "tools": "⚒",
+    "settings": "⚙",
+    "log": "≡",
+}
+
+LOG_MAX_LINES = 4000
+LOG_TRIM_LINES = 1200
+MAX_LISTED = 12
+
+# ---------------------------------------------------------------------------
+# ANSI parsing (Rich writes real ANSI when FORCE_COLOR is set)
+# ---------------------------------------------------------------------------
+ESC_RE = re.compile(
+    r"\x1b\[([0-9;]*)m"                       # SGR
+    r"|\x1b\[[0-?]*[ -/]*[@-~]"               # other CSI
+    r"|\x1b\][^\x07]*(?:\x07|\x1b\\)"         # OSC
+    r"|\x1b[@-_]"                             # single-char escapes
+)
+
+ANSI_BASE = [
+    "#6E6E73", "#FF453A", "#30D158", "#FFD60A",
+    "#0A84FF", "#BF5AF2", "#64D2FF", "#F2F2F7",
+]
+ANSI_BRIGHT = [
+    "#8E8E93", "#FF6961", "#32D74B", "#FFE066",
+    "#64A8FF", "#DA8FFF", "#8BE9FD", "#FFFFFF",
+]
+
+
+def _xterm_palette():
+    palette = list(ANSI_BASE) + list(ANSI_BRIGHT)
+    steps = [0, 95, 135, 175, 215, 255]
+    for r in steps:
+        for g in steps:
+            for b in steps:
+                palette.append(f"#{r:02X}{g:02X}{b:02X}")
+    for index in range(24):
+        level = 8 + index * 10
+        palette.append(f"#{level:02X}{level:02X}{level:02X}")
+    return palette
+
+
+XTERM = _xterm_palette()
+
+
+def _blank_state():
+    return {"fg": None, "bg": None, "bold": False, "dim": False,
+            "italic": False, "underline": False}
+
+
+def _apply_sgr(state, params):
+    try:
+        codes = [int(part) if part else 0 for part in params.replace(":", ";").split(";")]
+    except ValueError:
+        return
+    index = 0
+    while index < len(codes):
+        code = codes[index]
+        if code == 0:
+            state.update(_blank_state())
+        elif code == 1:
+            state["bold"] = True
+        elif code == 2:
+            state["dim"] = True
+        elif code == 3:
+            state["italic"] = True
+        elif code == 4:
+            state["underline"] = True
+        elif code == 22:
+            state["bold"] = False
+            state["dim"] = False
+        elif code == 23:
+            state["italic"] = False
+        elif code == 24:
+            state["underline"] = False
+        elif 30 <= code <= 37:
+            state["fg"] = ANSI_BASE[code - 30]
+        elif code == 39:
+            state["fg"] = None
+        elif 40 <= code <= 47:
+            state["bg"] = ANSI_BASE[code - 40]
+        elif code == 49:
+            state["bg"] = None
+        elif 90 <= code <= 97:
+            state["fg"] = ANSI_BRIGHT[code - 90]
+        elif 100 <= code <= 107:
+            state["bg"] = ANSI_BRIGHT[code - 100]
+        elif code in (38, 48) and index + 2 < len(codes):
+            target = "fg" if code == 38 else "bg"
+            mode = codes[index + 1]
+            if mode == 5 and index + 2 < len(codes):
+                value = codes[index + 2]
+                if 0 <= value < len(XTERM):
+                    state[target] = XTERM[value]
+                index += 2
+            elif mode == 2 and index + 4 < len(codes):
+                r, g, b = codes[index + 2], codes[index + 3], codes[index + 4]
+                state[target] = f"#{max(0, min(r, 255)):02X}{max(0, min(g, 255)):02X}{max(0, min(b, 255)):02X}"
+                index += 4
+        index += 1
+
+
+def parse_ansi(text):
+    """Split text into ``(segment, style)`` pairs, applying SGR codes."""
+    segments = []
+    state = _blank_state()
+    pos = 0
+    for match in ESC_RE.finditer(text):
+        if match.start() > pos:
+            segments.append((text[pos:match.start()], dict(state)))
+        if match.group(1) is not None:
+            _apply_sgr(state, match.group(1))
+        pos = match.end()
+    if pos < len(text):
+        segments.append((text[pos:], dict(state)))
+    return segments
+
+
+def heuristic_tag(line):
+    """Fallback colouring for lines that arrive without ANSI codes."""
+    low = line.lower()
+    if re.match(r"\s*(✓|✔|finished|success)", low):
+        return "ok"
+    if re.search(r"error|failed|traceback|exception|✗|danger", low):
+        return "err"
+    if re.search(r"warning|warn|skipped|could not|no tracks|not found", low):
+        return "warn"
+    if re.match(r"\s*\[\d+/\d+\]", line):
+        return "accent"
+    if re.match(r"\s*(syncing|downloading|fetching|searching|tracks found)", low):
+        return "head"
+    return None
 
 
 # ---------------------------------------------------------------------------
-# Small helpers
+# Fonts and small helpers
 # ---------------------------------------------------------------------------
+def _first_family(root, candidates, fallback):
+    available = set(tkfont.families(root))
+    for name in candidates:
+        if name in available:
+            return name
+    return fallback
+
+
+def build_fonts(root):
+    body = _first_family(
+        root, ("Segoe UI Variable Text", "Segoe UI", "Helvetica Neue", "Arial"), "Arial")
+    display = _first_family(
+        root, ("Segoe UI Variable Display", "Segoe UI Variable Text", "Segoe UI", "Helvetica Neue"),
+        body)
+    mono = _first_family(root, ("Cascadia Mono", "Consolas", "Courier New"), "Courier New")
+    icons = _first_family(root, ("Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"),
+                          "Segoe UI Symbol")
+
+    def make(family, size, weight="normal", slant="roman"):
+        return tkfont.Font(root=root, family=family, size=size, weight=weight, slant=slant)
+
+    return {
+        "icon_pua": icons in ("Segoe Fluent Icons", "Segoe MDL2 Assets"),
+        "display": make(display, 24, "bold"),
+        "title": make(display, 17, "bold"),
+        "section": make(body, 13, "bold"),
+        "nav": make(body, 12),
+        "body": make(body, 12),
+        "body_bold": make(body, 12, "bold"),
+        "caption": make(body, 10),
+        "caption_bold": make(body, 10, "bold"),
+        "logo": make(display, 16, "bold"),
+        "icon": make(icons, 13),
+        "icon_small": make(icons, 11),
+        "mono": make(mono, 10),
+        "mono_bold": make(mono, 10, "bold"),
+        "mono_italic": make(mono, 10, slant="italic"),
+        "mono_bold_italic": make(mono, 10, "bold", "italic"),
+    }
+
+
+def detect_dark_mode():
+    override = os.environ.get("BRAINZPOD_THEME", "").strip().lower()
+    if override in ("light", "dark"):
+        return override == "dark"
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as key:
+            value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return int(value) == 0
+    except Exception:
+        return False
+
+
+def widget_bg(widget, fallback):
+    try:
+        return widget.cget("bg")
+    except tk.TclError:
+        return fallback
+
+
+def rounded_rect(canvas, x1, y1, x2, y2, radius, **kwargs):
+    radius = max(1, min(radius, (x2 - x1) / 2, (y2 - y1) / 2))
+    points = [
+        x1 + radius, y1,
+        x2 - radius, y1,
+        x2, y1,
+        x2, y1 + radius,
+        x2, y2 - radius,
+        x2, y2,
+        x2 - radius, y2,
+        x1 + radius, y2,
+        x1, y2,
+        x1, y2 - radius,
+        x1, y1 + radius,
+        x1, y1,
+    ]
+    return canvas.create_polygon(points, smooth=True, splinesteps=24, **kwargs)
+
+
+def label(parent, app, text=None, textvariable=None, font="body", fg="text",
+          bg=None, **kwargs):
+    return tk.Label(
+        parent,
+        text=text,
+        textvariable=textvariable,
+        font=app.fonts[font],
+        fg=getattr(app.t, fg),
+        bg=bg if bg is not None else app.t.bg,
+        anchor=kwargs.pop("anchor", "w"),
+        justify=kwargs.pop("justify", "left"),
+        **kwargs,
+    )
+
+
+def separator(parent, app, bg=None, pady=0):
+    frame = tk.Frame(parent, bg=bg or app.t.sep, height=1)
+    frame.pack(fill="x", pady=pady)
+    return frame
+
+
 def _fmt_mb(num_bytes):
     try:
         return f"{float(num_bytes) / (1024 * 1024):.1f} MB"
@@ -94,9 +415,14 @@ def _short_json(obj, limit=320):
 
 def _display_arg(arg):
     text = str(arg)
-    if " " in text or "\t" in text:
-        return f'"{text}"'
-    return text
+    return f'"{text}"' if (" " in text or "\t" in text) else text
+
+
+def _colorref(colour):
+    value = colour.lstrip("#")
+    red, green, blue = (int(value[index:index + 2], 16)
+                        for index in (0, 2, 4))
+    return (blue << 16) | (green << 8) | red
 
 
 def _read_config_silent():
@@ -131,299 +457,511 @@ def _parse_bad_words(text):
 
 
 # ---------------------------------------------------------------------------
-# Theme
+# Widgets
 # ---------------------------------------------------------------------------
-def apply_theme(root):
-    style = ttk.Style(root)
-    try:
-        style.theme_use("clam")
-    except tk.TclError:
-        pass
+class PillButton(tk.Canvas):
+    """Rounded button drawn on a canvas (primary / secondary / quiet / danger)."""
 
-    root.configure(bg=BG)
+    COLORS = {
+        "primary": ("accent", "accent_hover", "accent_pressed", "on_accent", None),
+        "secondary": ("button", "button_hover", "button_pressed", "text", "field_border"),
+        "quiet": ("__bg__", "accent_soft", "accent_soft", "accent_text", None),
+        "danger": ("red", "red", "red", "on_accent", None),
+        "danger_quiet": ("__bg__", "red_soft", "red_soft", "red", None),
+        "danger_outline": ("__bg__", "red_soft", "red_soft", "red", "red"),
+    }
 
-    style.configure(".", background=BG, foreground=FG, font=UI_FONT,
-                    borderwidth=0)
-    style.configure("TFrame", background=BG)
-    style.configure("Card.TFrame", background=PANEL)
-    style.configure("TLabel", background=BG, foreground=FG)
-    style.configure("Card.TLabel", background=PANEL, foreground=FG)
-    style.configure("Muted.TLabel", background=BG, foreground=MUTED)
-    style.configure("CardMuted.TLabel", background=PANEL, foreground=MUTED)
-    style.configure("H1.TLabel", background=BG, foreground=FG, font=UI_FONT_H1)
-    style.configure("H2.TLabel", background=BG, foreground=MUTED,
-                    font=UI_FONT_H2)
-    style.configure("CardTitle.TLabel", background=PANEL, foreground=FG,
-                    font=UI_FONT_H2)
-
-    style.configure("TButton", background=PANEL_HI, foreground=FG,
-                    padding=(10, 6), borderwidth=1, relief="flat")
-    style.map(
-        "TButton",
-        background=[("disabled", PANEL), ("pressed", "#3a3f47"),
-                    ("active", "#383d45")],
-        foreground=[("disabled", "#6b7280"), ("active", FG)],
-    )
-    style.configure("Accent.TButton", background=ACCENT_BG,
-                    foreground="#ffffff", padding=(10, 6), borderwidth=1,
-                    relief="flat")
-    style.map(
-        "Accent.TButton",
-        background=[("disabled", "#2b4a72"), ("pressed", "#1a5fc9"),
-                    ("active", ACCENT_BG_HI)],
-        foreground=[("disabled", "#9db4cd"), ("active", "#ffffff")],
-    )
-    style.configure("Mini.TButton", background=PANEL_HI, foreground=MUTED,
-                    padding=(6, 2), borderwidth=1, relief="flat",
-                    font=UI_FONT_MINI)
-    style.map("Mini.TButton",
-              background=[("active", "#383d45"), ("pressed", "#3a3f47")],
-              foreground=[("active", FG)])
-
-    style.configure("TCheckbutton", background=BG, foreground=FG)
-    style.map("TCheckbutton", background=[("active", BG)],
-              foreground=[("disabled", MUTED)])
-    style.configure("Card.TCheckbutton", background=PANEL, foreground=FG)
-    style.map("Card.TCheckbutton", background=[("active", PANEL)],
-              foreground=[("disabled", MUTED)])
-    style.configure("Album.TCheckbutton", background=PANEL, foreground=FG,
-                    padding=(8, 4, 8, 4))
-    style.map(
-        "Album.TCheckbutton",
-        background=[("active", PANEL_HI), ("selected", PANEL)],
-        foreground=[("disabled", MUTED), ("active", "#ffffff")],
-    )
-
-    style.configure("TEntry", fieldbackground=FIELD_BG, foreground=FG,
-                    insertcolor=FG, bordercolor=BORDER, lightcolor=BORDER,
-                    darkcolor=BORDER, padding=(6, 5))
-    style.map("TEntry", fieldbackground=[("focus", "#1f2126")],
-              bordercolor=[("focus", ACCENT)])
-    style.configure("TSpinbox", fieldbackground=FIELD_BG, foreground=FG,
-                    insertcolor=FG, arrowcolor=MUTED, bordercolor=BORDER,
-                    lightcolor=BORDER, darkcolor=BORDER, padding=(6, 4))
-    style.map("TSpinbox", fieldbackground=[("focus", "#1f2126")],
-              bordercolor=[("focus", ACCENT)])
-
-    style.configure("TSeparator", background=BORDER)
-    style.configure("Vertical.TScrollbar", background=PANEL_HI,
-                    troughcolor=BG, bordercolor=BG, arrowcolor=MUTED,
-                    width=11, arrowsize=11)
-    style.map("Vertical.TScrollbar", background=[("active", "#3a3f47")])
-    style.configure("Horizontal.TScrollbar", background=PANEL_HI,
-                    troughcolor=BG, bordercolor=BG, arrowcolor=MUTED,
-                    width=11, arrowsize=11)
-
-    style.configure("TNotebook", background=BG, borderwidth=0,
-                    bordercolor=BG, lightcolor=BG, darkcolor=BG,
-                    tabmargins=(4, 6, 4, 0))
-    style.configure("TNotebook.Tab", background=PANEL, foreground=MUTED,
-                    padding=(16, 7), borderwidth=0)
-    style.map(
-        "TNotebook.Tab",
-        background=[("selected", BG), ("active", PANEL_HI)],
-        foreground=[("selected", FG), ("active", FG)],
-        expand=[("selected", (0, 0, 0, 0))],
-    )
-    return style
-
-
-# ---------------------------------------------------------------------------
-# Library tab
-# ---------------------------------------------------------------------------
-class LibraryManagerFrame(ttk.Frame):
-    """Album checklist + playlist selection + prune/restore, embedded."""
-
-    CHUNK = 60
-
-    def __init__(self, master, app):
-        super().__init__(master, padding=(16, 12))
-        self.app = app
-        self.core = None
-        self.sync = None
-        self.load_error = None
-        self.lib = {"tracks": {}}
-        self.playlists = {}
-        self.album_items = []
-        self.playlist_items = []
-        self.album_rows = []
-        self._playlist_files = []
-        self._album_generation = 0
-        self._create_index = 0
-        self._pending_checked = set()
-        self._filter_job = None
-        self.run_buttons = []
-
-        self.path_var = tk.StringVar(value="Library: (loading)")
-        self.summary_var = tk.StringVar(value="Nothing previewed yet.")
-
-        self.columnconfigure(0, weight=1)
-        self.rowconfigure(1, weight=1)
-        self._build()
-        self._bind_wheel()
-
-    # -- construction ---------------------------------------------------
-    def _build(self):
-        header = ttk.Frame(self)
-        header.grid(row=0, column=0, sticky="ew")
-        ttk.Label(header, textvariable=self.path_var,
-                  style="Muted.TLabel").pack(side="left")
-
-        body = ttk.Frame(self)
-        body.grid(row=1, column=0, sticky="nsew", pady=(8, 8))
-        body.columnconfigure(0, weight=3, minsize=470)
-        body.columnconfigure(1, weight=2, minsize=330)
-        body.rowconfigure(0, weight=1)
-        self._build_album_pane(body)
-        self._build_action_pane(body)
-
-        strip = ttk.Frame(self, style="Card.TFrame", padding=(12, 8))
-        strip.grid(row=2, column=0, sticky="ew")
-        strip.columnconfigure(0, weight=1)
-        summary = ttk.Label(strip, textvariable=self.summary_var,
-                            style="Card.TLabel", justify="left")
-        summary.grid(row=0, column=0, sticky="w")
-        ttk.Button(strip, text="Open Log", style="Mini.TButton",
-                   command=self.app.show_log).grid(row=0, column=1,
-                                                   sticky="e", padx=(8, 0))
-        strip.bind("<Configure>", lambda e: summary.configure(
-            wraplength=max(e.width - 130, 320)))
-
-    def _build_album_pane(self, parent):
-        pane = ttk.Frame(parent, style="Card.TFrame")
-        pane.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
-
-        head = ttk.Frame(pane, style="Card.TFrame")
-        head.pack(fill="x", padx=12, pady=(10, 6))
-        ttk.Label(head, text="Albums", style="CardTitle.TLabel").pack(
-            side="left")
-        self.album_count_label = ttk.Label(head, text="0 selected",
-                                           style="CardMuted.TLabel")
-        self.album_count_label.pack(side="right")
-
-        search_row = ttk.Frame(pane, style="Card.TFrame")
-        search_row.pack(fill="x", padx=12, pady=(0, 8))
-        self.search_var = tk.StringVar()
-        self.search_var.trace_add("write", self._on_search_change)
-        ttk.Entry(search_row, textvariable=self.search_var).pack(
-            side="left", fill="x", expand=True)
-        ttk.Button(search_row, text="All", style="Mini.TButton",
-                   command=lambda: self._set_all_visible(True)).pack(
-            side="left", padx=(6, 0))
-        ttk.Button(search_row, text="None", style="Mini.TButton",
-                   command=lambda: self._set_all_visible(False)).pack(
-            side="left", padx=(4, 0))
-
-        list_wrap = ttk.Frame(pane, style="Card.TFrame")
-        list_wrap.pack(fill="both", expand=True, padx=(6, 4), pady=(0, 6))
-        self.canvas = tk.Canvas(list_wrap, bg=PANEL, highlightthickness=0,
-                                bd=0, yscrollincrement=16, takefocus=1)
-        album_vsb = ttk.Scrollbar(list_wrap, orient="vertical",
-                                  command=self.canvas.yview,
-                                  style="Vertical.TScrollbar")
-        self.canvas.configure(yscrollcommand=album_vsb.set)
-        album_vsb.pack(side="right", fill="y")
-        self.canvas.pack(side="left", fill="both", expand=True)
-
-        self.album_inner = tk.Frame(self.canvas, bg=PANEL)
-        self._album_window = self.canvas.create_window(
-            (0, 0), window=self.album_inner, anchor="nw")
-        self.album_inner.bind("<Configure>", self._on_inner_configure)
-        self.canvas.bind("<Configure>", self._on_canvas_configure)
-
-    def _build_action_pane(self, parent):
-        pane = ttk.Frame(parent, style="Card.TFrame")
-        pane.grid(row=0, column=1, sticky="nsew")
-
-        head = ttk.Frame(pane, style="Card.TFrame")
-        head.pack(fill="x", padx=12, pady=(10, 2))
-        ttk.Label(head, text="Playlists", style="CardTitle.TLabel").pack(
-            side="left")
-        self.playlist_count_label = ttk.Label(head, text="0 selected",
-                                              style="CardMuted.TLabel")
-        self.playlist_count_label.pack(side="right")
-
-        ttk.Label(
-            pane,
-            text="Kept playlists keep every track they reference. "
-                 "Ctrl/Shift-click for more than one.",
-            style="CardMuted.TLabel", wraplength=330, justify="left",
-        ).pack(fill="x", padx=12)
-
-        pl_wrap = ttk.Frame(pane, style="Card.TFrame")
-        pl_wrap.pack(fill="x", padx=8, pady=(6, 8))
-        self.playlist_list = tk.Listbox(
-            pl_wrap, selectmode="extended", height=6, bg=FIELD_BG, fg=FG,
-            selectbackground=SELECT_BG, selectforeground="#ffffff",
-            activestyle="none", highlightthickness=1,
-            highlightbackground=BORDER, highlightcolor=ACCENT, bd=0,
-            exportselection=False, font=UI_FONT,
+    def __init__(self, master, app, text, command=None, variant="secondary",
+                 width=None, height=32, font="body", bg=None, radius=8,
+                 pad=16):
+        parent_bg = bg if bg is not None else widget_bg(master, app.t.bg)
+        self._font = app.fonts[font]
+        self._pad = pad
+        computed = self._font.measure(text) + pad * 2
+        super().__init__(
+            master,
+            width=width or max(computed, 44),
+            height=height,
+            bg=parent_bg,
+            highlightthickness=0,
+            bd=0,
+            takefocus=1,
+            cursor="hand2",
         )
-        pl_vsb = ttk.Scrollbar(pl_wrap, orient="vertical",
-                               command=self.playlist_list.yview,
-                               style="Vertical.TScrollbar")
-        self.playlist_list.configure(yscrollcommand=pl_vsb.set)
-        pl_vsb.pack(side="right", fill="y")
-        self.playlist_list.pack(side="left", fill="both", expand=True)
-        self.playlist_list.bind("<<ListboxSelect>>",
-                                self._on_playlist_select)
+        self.app = app
+        self.t = app.t
+        self.variant = variant
+        self.command = command
+        self._text = text
+        self._enabled = True
+        self._hover = False
+        self._pressed = False
+        self._radius = radius
+        self._bg = parent_bg
+        self._focus = False
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Return>", lambda _e: self._invoke())
+        self.bind("<space>", lambda _e: self._invoke())
+        self._draw()
 
-        self.itunes_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(
-            pane, text="Keep iTunes clean (update iTunes after prune)",
-            variable=self.itunes_var, style="Card.TCheckbutton",
-        ).pack(anchor="w", padx=12, pady=(0, 8))
+    # -- state -----------------------------------------------------------
+    def set_enabled(self, enabled):
+        enabled = bool(enabled)
+        if enabled == self._enabled:
+            return
+        self._enabled = enabled
+        self.configure(cursor="hand2" if enabled else "arrow")
+        if not enabled:
+            self._hover = self._pressed = False
+        self._draw()
 
-        btns = ttk.Frame(pane, style="Card.TFrame")
-        btns.pack(fill="x", padx=12)
-        btns.columnconfigure(0, weight=1)
-        btns.columnconfigure(1, weight=1)
-        self.btn_refresh = ttk.Button(btns, text="Refresh",
-                                      command=self.refresh)
-        self.btn_preview = ttk.Button(btns, text="Preview",
-                                      command=self.preview)
-        self.btn_prune = ttk.Button(btns, text="Prune (archive)",
-                                    command=self.prune,
-                                    style="Accent.TButton")
-        self.btn_restore = ttk.Button(btns, text="Restore archive\u2026",
-                                      command=self.restore)
-        self.btn_refresh.grid(row=0, column=0, sticky="ew", padx=(0, 4),
-                              pady=(0, 6))
-        self.btn_preview.grid(row=0, column=1, sticky="ew", padx=(4, 0),
-                              pady=(0, 6))
-        self.btn_prune.grid(row=1, column=0, sticky="ew", padx=(0, 4))
-        self.btn_restore.grid(row=1, column=1, sticky="ew", padx=(4, 0))
-        self.run_buttons = [self.btn_refresh, self.btn_preview, self.btn_prune,
-                            self.btn_restore]
+    def set_text(self, text):
+        self._text = text
+        self._draw()
 
-        ttk.Label(
-            pane,
-            text="Preview is a dry run. Prune moves non-kept tracks into "
-                 "a timestamped archive and reports to the Log tab.",
-            style="CardMuted.TLabel", wraplength=330, justify="left",
-        ).pack(fill="x", padx=12, pady=(8, 10))
+    # -- drawing ---------------------------------------------------------
+    def _palette(self):
+        fill_key, hover_key, pressed_key, fg_key, border_key = self.COLORS[self.variant]
+        if not self._enabled:
+            fill = self.t.card_alt
+            fg = self.t.text3
+            border = self.t.border
+        else:
+            fill = self._bg if fill_key == "__bg__" else getattr(self.t, fill_key)
+            fg = getattr(self.t, fg_key)
+            border = getattr(self.t, border_key) if border_key else None
+            if self.variant == "danger":
+                fill = getattr(self.t, pressed_key if self._pressed else fill_key)
+            elif self._pressed:
+                fill = getattr(self.t, pressed_key)
+            elif self._hover:
+                fill = getattr(self.t, hover_key)
+        return fill, fg, border
 
-    def _bind_wheel(self):
+    def _draw(self):
+        width = max(self.winfo_width(), int(self.cget("width")))
+        height = max(self.winfo_height(), int(self.cget("height")))
+        self.delete("all")
+        fill, fg, border = self._palette()
+        kwargs = {"fill": fill, "outline": border or fill, "width": 1}
+        rounded_rect(self, 1, 1, width - 1, height - 1, self._radius, **kwargs)
+        self.create_text(width / 2, height / 2, text=self._text, fill=fg,
+                         font=self._font)
+        if self._focus:
+            rounded_rect(self, 2.5, 2.5, width - 2.5, height - 2.5,
+                         max(self._radius - 2, 3), fill="",
+                         outline=self.t.accent, width=1)
+
+    # -- events ----------------------------------------------------------
+    def _on_enter(self, _event):
+        if not self._enabled:
+            return
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _event):
+        self._hover = False
+        self._pressed = False
+        self._draw()
+
+    def _on_press(self, _event):
+        if not self._enabled:
+            return
+        self._pressed = True
+        self._draw()
+
+    def _on_release(self, event):
+        if not self._enabled:
+            return
+        inside = 0 <= event.x <= self.winfo_width() and 0 <= event.y <= self.winfo_height()
+        self._pressed = False
+        self._draw()
+        if inside:
+            self._invoke()
+
+    def _invoke(self):
+        if self._enabled and self.command is not None:
+            self.command()
+
+    def _on_focus_in(self, _event):
+        self._focus = True
+        self._draw()
+
+    def _on_focus_out(self, _event):
+        self._focus = False
+        self._draw()
+
+
+class Switch(tk.Canvas):
+    """iOS-style switch bound to a BooleanVar."""
+
+    WIDTH = 46
+    HEIGHT = 28
+
+    def __init__(self, master, app, variable, command=None, bg=None):
+        parent_bg = bg if bg is not None else widget_bg(master, app.t.card)
+        super().__init__(master, width=self.WIDTH, height=self.HEIGHT,
+                         bg=parent_bg, highlightthickness=0, bd=0,
+                         takefocus=1, cursor="hand2")
+        self.app = app
+        self.t = app.t
+        self.var = variable
+        self.command = command
+        self._pos = 1.0 if variable.get() else 0.0
+        self._job = None
+        self.bind("<Button-1>", lambda _e: self.toggle())
+        self.bind("<space>", lambda _e: self.toggle())
+        self.bind("<Return>", lambda _e: self.toggle())
+        self.bind("<FocusIn>", lambda _e: self._draw())
+        self.bind("<FocusOut>", lambda _e: self._draw())
+        self._trace = variable.trace_add("write", self._on_var)
+        self._draw()
+
+    def _on_var(self, *_args):
+        target = 1.0 if self.var.get() else 0.0
+        self._animate_to(target)
+
+    def toggle(self):
+        self.var.set(not self.var.get())
+        if self.command:
+            self.command()
+
+    def _animate_to(self, target):
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except tk.TclError:
+                pass
+            self._job = None
+        start = self._pos
+        steps = 6
+
+        def step(index=1):
+            if not self.winfo_exists():
+                return
+            self._pos = start + (target - start) * index / steps
+            self._draw()
+            if index < steps:
+                self._job = self.after(16, lambda: step(index + 1))
+            else:
+                self._job = None
+
+        step()
+
+    def _draw(self):
+        self.delete("all")
+        on = self._pos > 0.5
+        track = self.t.accent if on else (self.t.field_border if self.t.name == "light" else "#48484A")
+        rounded_rect(self, 1, 1, self.WIDTH - 1, self.HEIGHT - 1,
+                     self.HEIGHT / 2 - 1, fill=track, outline=track)
+        diameter = self.HEIGHT - 8
+        left = 4 + (self.WIDTH - 8 - diameter) * self._pos
+        self.create_oval(left, 4, left + diameter, 4 + diameter,
+                         fill="#FFFFFF", outline="")
+        if self.focus_get() is self:
+            rounded_rect(self, 0.5, 0.5, self.WIDTH - 0.5, self.HEIGHT - 0.5,
+                         self.HEIGHT / 2, fill="", outline=self.t.accent,
+                         width=1)
+
+
+class Field(tk.Frame):
+    """A flat text field with an accent focus ring and optional placeholder."""
+
+    def __init__(self, master, app, textvariable, bg=None, show=None, width=None,
+                 placeholder=None):
+        parent_bg = bg if bg is not None else widget_bg(master, app.t.card)
+        super().__init__(master, bg=parent_bg, highlightthickness=1,
+                         highlightbackground=app.t.field_border,
+                         highlightcolor=app.t.accent, bd=0)
+        self.app = app
+        self.entry = tk.Entry(
+            self,
+            textvariable=textvariable,
+            show=show or "",
+            width=width or 20,
+            bg=app.t.field,
+            fg=app.t.text,
+            insertbackground=app.t.accent,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            font=app.fonts["body"],
+            selectbackground=app.t.accent_soft,
+            selectforeground=app.t.text,
+        )
+        self.entry.pack(fill="x", padx=10, pady=7)
+        self._placeholder = None
+        if placeholder:
+            self._placeholder = tk.Label(
+                self, text=placeholder, bg=app.t.field, fg=app.t.text3,
+                font=app.fonts["body"], anchor="w", cursor="xterm")
+            self._placeholder.bind("<Button-1>",
+                                   lambda _e: self.entry.focus_set())
+            self._placeholder.place(x=11, rely=0.5, anchor="w")
+            textvariable.trace_add("write",
+                                   lambda *_a: self._sync_placeholder())
+        self.entry.bind("<FocusIn>", self._on_focus_in)
+        self.entry.bind("<FocusOut>", self._on_focus_out)
+
+    def _on_focus_in(self, _event):
+        self.configure(highlightbackground=self.app.t.accent)
+        self._sync_placeholder()
+
+    def _on_focus_out(self, _event):
+        self.configure(highlightbackground=self.app.t.field_border)
+        self._sync_placeholder()
+
+    def _sync_placeholder(self):
+        if self._placeholder is None:
+            return
+        if self.entry.get() or self.entry.focus_get() is self.entry:
+            self._placeholder.place_forget()
+        else:
+            self._placeholder.place(x=11, rely=0.5, anchor="w")
+
+    def focus(self):
+        self.entry.focus_set()
+
+    def bind_return(self, callback):
+        self.entry.bind("<Return>", lambda _e: callback())
+
+
+class TextBox(tk.Frame):
+    """Bordered multiline text box with an accent focus ring."""
+
+    def __init__(self, master, app, height=4, bg=None):
+        parent_bg = bg if bg is not None else widget_bg(master, app.t.card)
+        super().__init__(master, bg=parent_bg, highlightthickness=1,
+                         highlightbackground=app.t.field_border,
+                         highlightcolor=app.t.accent, bd=0)
+        self.text = tk.Text(
+            self,
+            height=height,
+            wrap="word",
+            bg=app.t.field,
+            fg=app.t.text,
+            insertbackground=app.t.accent,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=8,
+            font=app.fonts["body"],
+            selectbackground=app.t.accent_soft,
+            selectforeground=app.t.text,
+            undo=True,
+        )
+        self.text.pack(fill="both", expand=True)
+        self.text.bind("<FocusIn>", lambda _e: self.configure(
+            highlightbackground=app.t.accent))
+        self.text.bind("<FocusOut>", lambda _e: self.configure(
+            highlightbackground=app.t.field_border))
+
+    def get(self):
+        return self.text.get("1.0", "end")
+
+    def set(self, value):
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", value)
+
+
+class CheckRow(tk.Frame):
+    """A list row with a rounded checkbox."""
+
+    BOX = 18
+
+    def __init__(self, master, app, text, variable, subtext=None,
+                 command=None, bg=None):
+        self.app = app
+        self.t = app.t
+        self.var = variable
+        self.command = command
+        self._bg = bg if bg is not None else widget_bg(master, app.t.card)
+        super().__init__(master, bg=self._bg, highlightthickness=2,
+                         highlightbackground=self._bg,
+                         highlightcolor=self.t.accent, bd=0, takefocus=1,
+                         cursor="hand2")
+        self.box = tk.Canvas(self, width=self.BOX, height=self.BOX, bg=self._bg,
+                             highlightthickness=0, bd=0, cursor="hand2")
+        self.box.pack(side="left", padx=(12, 10), pady=6)
+        text_wrap = tk.Frame(self, bg=self._bg)
+        text_wrap.pack(side="left", fill="both", expand=True, pady=5,
+                       padx=(0, 12))
+        self.primary = label(text_wrap, app, text=text, font="body",
+                             bg=self._bg)
+        self.primary.pack(anchor="w")
+        self.secondary = None
+        if subtext:
+            self.secondary = label(text_wrap, app, text=subtext,
+                                   font="caption", fg="text2", bg=self._bg)
+            self.secondary.pack(anchor="w", pady=(1, 0))
+
+        self._targets = [self, self.box, text_wrap, self.primary]
+        if self.secondary is not None:
+            self._targets.append(self.secondary)
+        for widget in self._targets:
+            widget.bind("<Button-1>", self._toggle)
+            widget.bind("<Enter>", self._on_enter)
+            widget.bind("<Leave>", self._on_leave)
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<space>", lambda _e: self._toggle(None))
+        self.bind("<Return>", lambda _e: self._toggle(None))
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self._trace = variable.trace_add("write", lambda *_a: self._draw_box())
+        self._draw_box()
+
+    def _on_configure(self, event):
+        wrap = max(event.width - 74, 140)
+        self.primary.configure(wraplength=wrap)
+        if self.secondary is not None:
+            self.secondary.configure(wraplength=wrap)
+
+    def _on_enter(self, _event):
+        self._set_bg(self.t.card_alt)
+
+    def _on_leave(self, _event):
+        self._set_bg(self._bg)
+
+    def _set_bg(self, colour):
+        for widget in self._targets:
+            try:
+                widget.configure(bg=colour)
+            except tk.TclError:
+                pass
+        self.box.configure(bg=colour)
+
+    def _on_focus_in(self, _event):
+        self.configure(highlightbackground=self.t.accent)
+
+    def _on_focus_out(self, _event):
+        self.configure(highlightbackground=self._bg)
+
+    def _toggle(self, _event):
+        self.var.set(not self.var.get())
+        if self.command:
+            self.command()
+
+    def _draw_box(self):
+        if not self.box.winfo_exists():
+            return
+        self.box.delete("all")
+        checked = bool(self.var.get())
+        if checked:
+            rounded_rect(self.box, 1, 1, self.BOX - 1, self.BOX - 1, 5,
+                         fill=self.t.accent, outline=self.t.accent)
+            self.box.create_line(5, 9.5, 8, 12.5, 13.5, 5.5,
+                                 fill="#FFFFFF", width=2,
+                                 capstyle="round", joinstyle="round")
+        else:
+            rounded_rect(self.box, 1, 1, self.BOX - 1, self.BOX - 1, 5,
+                         fill=self.t.field, outline=self.t.field_border,
+                         width=1)
+
+    def set_text(self, text, subtext=None):
+        self.primary.configure(text=text)
+        if subtext is not None and self.secondary is not None:
+            self.secondary.configure(text=subtext)
+
+
+class Stepper(tk.Frame):
+    """Numeric field with minus / plus buttons."""
+
+    def __init__(self, master, app, variable, minimum=1, maximum=999,
+                 step=5, bg=None):
+        parent_bg = bg if bg is not None else widget_bg(master, app.t.card)
+        super().__init__(master, bg=parent_bg)
+        self.app = app
+        self.var = variable
+        self.minimum = minimum
+        self.maximum = maximum
+        self.step = step
+        self.minus = PillButton(self, app, "−", self._dec, "secondary",
+                                width=28, height=28, bg=parent_bg, pad=0,
+                                font="body_bold")
+        self.minus.pack(side="left")
+        self.value = tk.Entry(
+            self, textvariable=variable, width=4, justify="center",
+            bg=app.t.field, fg=app.t.text, insertbackground=app.t.accent,
+            relief="flat", bd=0, highlightthickness=1,
+            highlightbackground=app.t.field_border,
+            highlightcolor=app.t.accent, font=app.fonts["body"],
+        )
+        self.value.pack(side="left", padx=6, ipady=5)
+        self.plus = PillButton(self, app, "+", self._inc, "secondary",
+                               width=28, height=28, bg=parent_bg, pad=0,
+                               font="body_bold")
+        self.plus.pack(side="left")
+
+    def _current(self):
         try:
-            self.winfo_toplevel().bind_all("<MouseWheel>",
-                                           self._on_mousewheel, add="+")
-        except tk.TclError:
-            pass
+            return max(self.minimum, min(int(self.var.get()), self.maximum))
+        except (TypeError, ValueError):
+            return self.minimum
 
-    # -- scrolling ------------------------------------------------------
-    def _on_inner_configure(self, _event=None):
+    def _dec(self):
+        self.var.set(str(max(self.minimum, self._current() - self.step)))
+
+    def _inc(self):
+        self.var.set(str(min(self.maximum, self._current() + self.step)))
+
+
+class ScrollArea(tk.Frame):
+    """A canvas-backed scroll region that only reacts to its own pointer."""
+
+    def __init__(self, master, app, bg=None, style="Apple.Vertical.TScrollbar",
+                 height=120):
+        self.bg = bg if bg is not None else widget_bg(master, app.t.bg)
+        super().__init__(master, bg=self.bg)
+        self.canvas = tk.Canvas(self, bg=self.bg, highlightthickness=0, bd=0,
+                                yscrollincrement=18, takefocus=0,
+                                height=height)
+        self.scrollbar = ttk.Scrollbar(self, orient="vertical",
+                                       command=self.canvas.yview, style=style)
+        self.canvas.configure(yscrollcommand=self.scrollbar.set)
+        self.scrollbar.pack(side="right", fill="y")
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.inner = tk.Frame(self.canvas, bg=self.bg)
+        self._window = self.canvas.create_window((0, 0), window=self.inner,
+                                                 anchor="nw")
+        self.inner.bind("<Configure>", self._on_inner)
+        self.canvas.bind("<Configure>", self._on_canvas)
+        self.canvas.bind_all("<MouseWheel>", self._on_wheel, add="+")
+
+    def _on_inner(self, _event=None):
         try:
             self.canvas.configure(scrollregion=self.canvas.bbox("all"))
         except tk.TclError:
             pass
+        self._sync_scrollbar()
 
-    def _on_canvas_configure(self, event):
+    def _on_canvas(self, event):
         try:
-            self.canvas.itemconfigure(self._album_window, width=event.width)
+            self.canvas.itemconfigure(self._window, width=event.width)
         except tk.TclError:
             pass
+        self._sync_scrollbar()
 
-    def _on_mousewheel(self, event):
+    def _sync_scrollbar(self):
+        try:
+            needed = self.inner.winfo_reqheight() > self.canvas.winfo_height() + 1
+        except tk.TclError:
+            return
+        try:
+            shown = bool(self.scrollbar.winfo_manager())
+        except tk.TclError:
+            return
+        if needed and not shown:
+            self.scrollbar.pack(side="right", fill="y", before=self.canvas)
+        elif not needed and shown:
+            self.scrollbar.pack_forget()
+
+    def _on_wheel(self, event):
         if not self.winfo_exists():
             return None
         try:
@@ -433,9 +971,8 @@ class LibraryManagerFrame(ttk.Frame):
         if widget is None:
             return None
         path = str(widget)
-        inner_path = str(self.album_inner)
-        if not (path == inner_path or path.startswith(inner_path + ".")
-                or path == str(self.canvas)):
+        inner = str(self.inner)
+        if not (path == inner or path.startswith(inner + ".") or widget is self.canvas):
             return None
         try:
             self.canvas.yview_scroll(-3 if event.delta > 0 else 3, "units")
@@ -443,7 +980,639 @@ class LibraryManagerFrame(ttk.Frame):
             return None
         return "break"
 
-    # -- core availability ---------------------------------------------
+    def scroll_top(self):
+        try:
+            self.canvas.yview_moveto(0)
+        except tk.TclError:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Pages
+# ---------------------------------------------------------------------------
+class Page(tk.Frame):
+    def __init__(self, master, app, title, subtitle=""):
+        super().__init__(master, bg=app.t.bg)
+        self.app = app
+        self.t = app.t
+        self.run_controls = []
+        self.header = tk.Frame(self, bg=app.t.bg)
+        self.header.pack(fill="x", padx=32, pady=(26, 14))
+        left = tk.Frame(self.header, bg=app.t.bg)
+        left.pack(side="left", fill="x", expand=True)
+        label(left, app, text=title, font="display", bg=app.t.bg).pack(anchor="w")
+        self.subtitle_var = tk.StringVar(value=subtitle)
+        label(left, app, textvariable=self.subtitle_var, font="body",
+              fg="text2", bg=app.t.bg).pack(anchor="w", pady=(3, 0))
+        self.actions = tk.Frame(self.header, bg=app.t.bg)
+        self.actions.pack(side="right")
+        self.body = tk.Frame(self, bg=app.t.bg)
+        self.body.pack(fill="both", expand=True, padx=32, pady=(0, 26))
+
+    def set_subtitle(self, text):
+        self.subtitle_var.set(text)
+
+    def on_show(self):
+        pass
+
+
+class DownloadPage(Page):
+    def __init__(self, master, app):
+        super().__init__(master, app, "Download",
+                         "Add a song or an album to your library.")
+        self.song_var = tk.StringVar()
+        self.album_var = tk.StringVar()
+        self.song_error = tk.StringVar()
+        self.album_error = tk.StringVar()
+        config = _read_config_silent()
+        self.embed_var = tk.BooleanVar(value=bool(config.get("embed_lyrics", True)))
+        self._build()
+
+    def _card_label(self, parent, text, fg="text", font="caption"):
+        return label(parent, self.app, text=text, fg=fg, font=font,
+                     bg=self.t.card)
+
+    def _build(self):
+        body = self.body
+        body.columnconfigure(0, weight=1)
+
+        # Song
+        song_card = Card(body, self.app)
+        song_card.pack(fill="x")
+        song_card.columnconfigure(0, weight=1)
+        self._card_label(song_card, "Song", "text", "section").grid(
+            row=0, column=0, sticky="w")
+        self._card_label(song_card, "Adds a single track to your library.",
+                         "text2").grid(row=1, column=0, sticky="w", pady=(2, 10))
+        song_row = tk.Frame(song_card, bg=self.t.card)
+        song_row.grid(row=2, column=0, sticky="ew")
+        song_row.columnconfigure(0, weight=1)
+        self.song_field = Field(song_row, self.app, self.song_var,
+                                placeholder="Song title and artist")
+        self.song_field.grid(row=0, column=0, sticky="ew")
+        self.song_field.bind_return(self.download_song)
+        self.btn_song = PillButton(song_row, self.app, "Download",
+                                   self.download_song, "primary", bg=self.t.card)
+        self.btn_song.grid(row=0, column=1, padx=(10, 0))
+        label(song_card, self.app, textvariable=self.song_error, font="caption",
+              fg="red", bg=self.t.card).grid(row=3, column=0, sticky="w",
+                                             pady=(6, 0))
+        self.song_var.trace_add("write", lambda *_a: self.song_error.set(""))
+
+        # Album
+        album_card = Card(body, self.app)
+        album_card.pack(fill="x", pady=(14, 0))
+        album_card.columnconfigure(0, weight=1)
+        self._card_label(album_card, "Album", "text", "section").grid(
+            row=0, column=0, sticky="w")
+        self._card_label(album_card, "Downloads the full tracklist with metadata.",
+                         "text2").grid(row=1, column=0, sticky="w", pady=(2, 10))
+        album_row = tk.Frame(album_card, bg=self.t.card)
+        album_row.grid(row=2, column=0, sticky="ew")
+        album_row.columnconfigure(0, weight=1)
+        self.album_field = Field(album_row, self.app, self.album_var,
+                                 placeholder="Album title and artist")
+        self.album_field.grid(row=0, column=0, sticky="ew")
+        self.album_field.bind_return(self.download_album)
+        self.btn_album = PillButton(album_row, self.app, "Download",
+                                    self.download_album, "primary",
+                                    bg=self.t.card)
+        self.btn_album.grid(row=0, column=1, padx=(10, 0))
+        label(album_card, self.app, textvariable=self.album_error,
+              font="caption", fg="red", bg=self.t.card).grid(
+            row=3, column=0, sticky="w", pady=(6, 0))
+        self.album_var.trace_add("write", lambda *_a: self.album_error.set(""))
+
+        # Options
+        options = Card(body, self.app)
+        options.pack(fill="x", pady=(14, 0))
+        row = tk.Frame(options, bg=self.t.card)
+        row.pack(fill="x")
+        Switch(row, self.app, self.embed_var, bg=self.t.card).pack(side="left")
+        text_wrap = tk.Frame(row, bg=self.t.card)
+        text_wrap.pack(side="left", padx=(12, 0))
+        label(text_wrap, self.app, text="Embed lyrics", font="body",
+              bg=self.t.card).pack(anchor="w")
+        label(text_wrap, self.app,
+              text="Adds synced lyrics when the source has them.",
+              font="caption", fg="text2", bg=self.t.card).pack(anchor="w")
+
+        # Library snapshot
+        summary = Card(body, self.app)
+        summary.pack(fill="x", pady=(14, 0))
+        row = tk.Frame(summary, bg=self.t.card)
+        row.pack(fill="x")
+        text_wrap = tk.Frame(row, bg=self.t.card)
+        text_wrap.pack(side="left", fill="x", expand=True)
+        label(text_wrap, self.app, text="Your library", font="section",
+              bg=self.t.card).pack(anchor="w")
+        self.library_var = tk.StringVar(value="Loading…")
+        label(text_wrap, self.app, textvariable=self.library_var,
+              font="caption", fg="text2", bg=self.t.card).pack(anchor="w")
+        PillButton(row, self.app, "Manage", lambda: self.app.show_page("library"),
+                   "secondary", bg=self.t.card).pack(side="right")
+        PillButton(row, self.app, "Open folder", self.open_folder, "quiet",
+                   bg=self.t.card).pack(side="right", padx=(0, 8))
+
+        label(body, self.app,
+              text="Downloads run in the background. Follow progress in Activity.",
+              font="caption", fg="text2").pack(anchor="w", pady=(14, 0))
+
+        self.run_controls = [self.btn_song, self.btn_album]
+
+    def on_show(self):
+        try:
+            import library_manager as core
+            lib, playlists = core.load_state()
+            tracks = len(lib.get("tracks", {}))
+            albums = len(core.album_catalog(lib))
+            self.library_var.set(
+                f"{tracks} track{'' if tracks == 1 else 's'} · "
+                f"{albums} album{'' if albums == 1 else 's'} · "
+                f"{len(playlists)} playlist"
+                f"{'' if len(playlists) == 1 else 's'}")
+        except Exception as exc:
+            self.library_var.set(f"Library unavailable: {exc}")
+
+    def open_folder(self):
+        try:
+            import sync
+            path = sync.MUSIC_DIR
+        except Exception as exc:
+            self.app.fail("Could not find the music folder", exc)
+            return
+        startfile = getattr(os, "startfile", None)
+        if startfile is None:
+            messagebox.showinfo("Not available",
+                                "Opening folders is Windows-only.",
+                                parent=self.winfo_toplevel())
+            return
+        if not Path(path).is_dir():
+            messagebox.showwarning("Folder not found",
+                                   f"{path}\n\nThe folder does not exist yet.",
+                                   parent=self.winfo_toplevel())
+            return
+        try:
+            startfile(str(path))
+        except Exception as exc:
+            self.app.fail("Could not open the music folder", exc)
+
+    def download_song(self):
+        query = self.song_var.get().strip()
+        if not query:
+            self.song_error.set("Enter a song name.")
+            self.song_field.focus()
+            return
+        args = ["song", query]
+        if not self.embed_var.get():
+            args.append("--no-lyrics")
+        self.app.run_command(args, f'Download song "{query}"')
+
+    def download_album(self):
+        query = self.album_var.get().strip()
+        if not query:
+            self.album_error.set("Enter an album name.")
+            self.album_field.focus()
+            return
+        args = ["album", query]
+        if not self.embed_var.get():
+            args.append("--no-lyrics")
+        self.app.run_command(args, f'Download album "{query}"')
+
+
+class PlaylistsPage(Page):
+    def __init__(self, master, app):
+        super().__init__(master, app, "Playlists",
+                         "Sync several stations at once, or import links.")
+        config = _read_config_silent()
+        try:
+            default_limit = max(int(config.get("playlist_limit", 20)), 1)
+        except (TypeError, ValueError):
+            default_limit = 20
+        self.limit_var = tk.StringVar(value=str(default_limit))
+        self.embed_var = tk.BooleanVar(value=bool(config.get("embed_lyrics", True)))
+        self.artist_var = tk.StringVar()
+        self.url_error = tk.StringVar()
+        self.station_vars = {}
+        self._build()
+
+    def _build(self):
+        body = self.body
+        body.columnconfigure(0, weight=6, minsize=380, uniform="playlists")
+        body.columnconfigure(1, weight=5, minsize=320, uniform="playlists")
+        body.rowconfigure(0, weight=1)
+
+        # -- stations (left) ------------------------------------------------
+        stations_card = Card(body, self.app)
+        stations_card.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        stations_card.columnconfigure(0, weight=1)
+        stations_card.rowconfigure(2, weight=1)
+        label(stations_card, self.app, text="Last.fm stations",
+              font="section", bg=self.t.card).grid(row=0, column=0, sticky="w")
+        label(stations_card, self.app,
+              text="Select one or more. Each becomes its own playlist.",
+              font="caption", fg="text2", bg=self.t.card).grid(
+            row=1, column=0, sticky="w", pady=(2, 4))
+
+        self.station_area = ScrollArea(stations_card, self.app,
+                                       bg=self.t.card,
+                                       style="Card.Vertical.TScrollbar",
+                                       height=210)
+        self.station_area.grid(row=2, column=0, sticky="nsew")
+        rows = self.station_area.inner
+        rows.columnconfigure(0, weight=1, uniform="stations")
+        rows.columnconfigure(1, weight=1, uniform="stations")
+        self.station_rows = []
+        self._station_columns = None
+        for index, (key, name, description, _flag) in enumerate(STATIONS):
+            var = tk.BooleanVar(value=False)
+            self.station_vars[key] = var
+            row = CheckRow(rows, self.app, name, var, subtext=description,
+                           command=self._update_station_action, bg=self.t.card)
+            self.station_rows.append(row)
+        self._layout_stations(2)
+        self.station_area.inner.bind("<Configure>", self._on_station_resize,
+                                     add="+")
+
+        sep = tk.Frame(stations_card, bg=self.t.sep, height=1)
+        sep.grid(row=3, column=0, sticky="ew", pady=(8, 10))
+
+        limit_row = tk.Frame(stations_card, bg=self.t.card)
+        limit_row.grid(row=4, column=0, sticky="w")
+        label(limit_row, self.app, text="Limit", font="body",
+              bg=self.t.card).pack(side="left")
+        Stepper(limit_row, self.app, self.limit_var, 1, 999, 5,
+                bg=self.t.card).pack(side="left", padx=(10, 8))
+        label(limit_row, self.app, text="tracks per playlist", font="caption",
+              fg="text2", bg=self.t.card).pack(side="left")
+
+        lyric_row = tk.Frame(stations_card, bg=self.t.card)
+        lyric_row.grid(row=5, column=0, sticky="w", pady=(8, 0))
+        Switch(lyric_row, self.app, self.embed_var, bg=self.t.card).pack(side="left")
+        label(lyric_row, self.app, text="Embed lyrics", font="caption",
+              fg="text2", bg=self.t.card).pack(side="left", padx=(10, 0))
+
+        action_row = tk.Frame(stations_card, bg=self.t.card)
+        action_row.grid(row=6, column=0, sticky="ew", pady=(14, 0))
+        action_row.columnconfigure(1, weight=1)
+        self.btn_stations = PillButton(
+            action_row, self.app, "Download playlists", self.run_stations,
+            "primary", width=200, bg=self.t.card)
+        self.btn_stations.grid(row=0, column=0, sticky="w")
+
+        # -- right column ---------------------------------------------------
+        right = tk.Frame(body, bg=self.t.bg)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+
+        link_card = Card(right, self.app)
+        link_card.grid(row=0, column=0, sticky="ew")
+        label(link_card, self.app, text="From a link", font="section",
+              bg=self.t.card).pack(anchor="w")
+        label(link_card, self.app,
+              text="Paste playlist links, one per line. YouTube, Spotify, "
+                   "Apple Music, JioSaavn and Last.fm.",
+              font="caption", fg="text2", bg=self.t.card,
+              wraplength=330).pack(anchor="w", pady=(2, 8))
+        self.urls_box = TextBox(link_card, self.app, height=4, bg=self.t.card)
+        self.urls_box.pack(fill="x")
+        self.urls_box.text.bind("<KeyRelease>", lambda _e: self._update_url_action())
+        self.urls_box.text.bind("<<Paste>>", lambda _e: self.after(20, self._update_url_action))
+        self.urls_box.text.bind("<<Cut>>", lambda _e: self.after(20, self._update_url_action))
+        self.url_error_label = label(link_card, self.app,
+                                     textvariable=self.url_error,
+                                     font="caption", fg="red", bg=self.t.card)
+        link_footer = tk.Frame(link_card, bg=self.t.card)
+        link_footer.pack(fill="x", pady=(10, 0))
+        self.link_footer = link_footer
+        self.btn_urls = PillButton(link_footer, self.app, "Import playlists",
+                                   self.run_urls, "primary", width=180,
+                                   bg=self.t.card)
+        self.btn_urls.pack(side="left")
+
+        artist_card = Card(right, self.app)
+        artist_card.grid(row=1, column=0, sticky="ew", pady=(14, 0))
+        label(artist_card, self.app, text="Artist radio", font="section",
+              bg=self.t.card).pack(anchor="w")
+        label(artist_card, self.app, text="A station built around one artist.",
+              font="caption", fg="text2", bg=self.t.card).pack(
+            anchor="w", pady=(2, 8))
+        artist_row = tk.Frame(artist_card, bg=self.t.card)
+        artist_row.pack(fill="x")
+        artist_row.columnconfigure(0, weight=1)
+        self.artist_field = Field(artist_row, self.app, self.artist_var)
+        self.artist_field.grid(row=0, column=0, sticky="ew")
+        self.artist_field.bind_return(self.run_artist)
+        self.btn_artist = PillButton(artist_row, self.app, "Create",
+                                     self.run_artist, "secondary",
+                                     bg=self.t.card)
+        self.btn_artist.grid(row=0, column=1, padx=(10, 0))
+
+        lyrics_card = Card(right, self.app)
+        lyrics_card.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        row = tk.Frame(lyrics_card, bg=self.t.card)
+        row.pack(fill="x")
+        text_wrap = tk.Frame(row, bg=self.t.card)
+        text_wrap.pack(side="left", fill="x", expand=True)
+        label(text_wrap, self.app, text="Lyrics", font="section",
+              bg=self.t.card).pack(anchor="w")
+        label(text_wrap, self.app,
+              text="Re-fetch synced lyrics for every track.",
+              font="caption", fg="text2", bg=self.t.card).pack(anchor="w")
+        self.btn_lyrics = PillButton(row, self.app, "Refresh",
+                                     self.refresh_all_lyrics, "secondary",
+                                     bg=self.t.card)
+        self.btn_lyrics.pack(side="right")
+
+        self.run_controls = [self.btn_stations, self.btn_urls, self.btn_artist,
+                             self.btn_lyrics]
+        self._update_station_action()
+        self._update_url_action()
+
+    # -- stations --------------------------------------------------------
+    def _on_station_resize(self, event):
+        self._layout_stations(2 if event.width >= 360 else 1)
+
+    def _layout_stations(self, columns):
+        if self._station_columns == columns:
+            return
+        self._station_columns = columns
+        inner = self.station_area.inner
+        inner.columnconfigure(0, weight=1,
+                              uniform="stations" if columns == 2 else "")
+        inner.columnconfigure(1, weight=1 if columns == 2 else 0,
+                              uniform="stations" if columns == 2 else "")
+        for index, row in enumerate(self.station_rows):
+            row.grid_forget()
+            if columns == 2:
+                padx = (0, 6) if index % 2 == 0 else (6, 0)
+            else:
+                padx = 0
+            row.grid(row=index // columns, column=index % columns,
+                     sticky="ew", padx=padx, pady=2)
+
+    def _selected_flags(self):
+        return [flag for key, _name, _desc, flag in STATIONS
+                if self.station_vars[key].get()]
+
+    def _update_station_action(self):
+        count = len(self._selected_flags())
+        self.btn_stations.set_text(
+            f"Download {count} playlist{'' if count == 1 else 's'}")
+        self.btn_stations.set_enabled(count > 0 and not self.app.busy)
+
+    def _limit(self):
+        text = self.limit_var.get().strip()
+        if not text.isdigit() or int(text) < 1:
+            messagebox.showwarning("Invalid limit",
+                                   "Limit must be a whole number of at least 1.",
+                                   parent=self.winfo_toplevel())
+            return None
+        return int(text)
+
+    def run_stations(self):
+        flags = self._selected_flags()
+        if not flags:
+            return
+        limit = self._limit()
+        if limit is None:
+            return
+        args = list(flags) + ["--limit", str(limit)]
+        if not self.embed_var.get():
+            args.append("--no-lyrics")
+        names = [name for key, name, _d, _f in STATIONS
+                 if self.station_vars[key].get()]
+        self.app.run_command(args, "Stations: " + ", ".join(names))
+
+    # -- links -----------------------------------------------------------
+    def _url_lines(self):
+        return [line.strip() for line in self.urls_box.get().splitlines()
+                if line.strip()]
+
+    def _split_urls(self):
+        good, bad = [], []
+        for line in self._url_lines():
+            low = line.lower()
+            if not low.startswith(("http://", "https://")):
+                bad.append(line)
+            elif not any(host in low for host in SUPPORTED_HOSTS):
+                bad.append(line)
+            else:
+                good.append(line)
+        return good, bad
+
+    def _update_url_action(self):
+        good, _bad = self._split_urls()
+        self.btn_urls.set_text(
+            f"Import {len(good)} playlist{'' if len(good) == 1 else 's'}")
+        self.btn_urls.set_enabled(bool(good) and not self.app.busy)
+        if getattr(self, "url_error_label", None) is not None and self.url_error.get():
+            self._set_url_error("")
+
+    def _set_url_error(self, message):
+        self.url_error.set(message)
+        widget = getattr(self, "url_error_label", None)
+        if widget is None:
+            return
+        if message:
+            if not widget.winfo_manager():
+                widget.pack(anchor="w", pady=(4, 0), before=self.link_footer)
+        else:
+            widget.pack_forget()
+
+    def run_urls(self):
+        good, bad = self._split_urls()
+        if bad:
+            self._set_url_error("Unsupported link: " + bad[0])
+            return
+        if not good:
+            self._set_url_error("Paste at least one playlist link.")
+            return
+        self._set_url_error("")
+        limit = self._limit()
+        if limit is None:
+            return
+        args = ["playlist"]
+        for url in good:
+            args.extend(["--playlist-url", url])
+        args.extend(["--limit", str(limit)])
+        if not self.embed_var.get():
+            args.append("--no-lyrics")
+        self.app.run_command(args, f"Import {len(good)} playlist link(s)")
+
+    def run_artist(self):
+        artist = self.artist_var.get().strip()
+        if not artist:
+            messagebox.showinfo("Artist needed", "Type an artist name first.",
+                                parent=self.winfo_toplevel())
+            return
+        limit = self._limit()
+        if limit is None:
+            return
+        args = ["--artist", artist, "--limit", str(limit)]
+        if not self.embed_var.get():
+            args.append("--no-lyrics")
+        self.app.run_command(args, f'Artist radio "{artist}"')
+
+    def refresh_all_lyrics(self):
+        self.app.run_command(["--refresh-all-lyrics"], "Refresh all lyrics")
+
+    def set_limit(self, value):
+        self.limit_var.set(str(value))
+
+    def on_show(self):
+        self._update_station_action()
+        self._update_url_action()
+
+
+class LibraryPage(Page):
+    CHUNK = 50
+
+    def __init__(self, master, app):
+        super().__init__(master, app, "Library", "Loading…")
+        self.core = None
+        self.sync = None
+        self.lib = {"tracks": {}}
+        self.playlists = {}
+        self.album_items = []
+        self.playlist_items = []
+        self.album_rows = []
+        self.playlist_rows = []
+        self._generation = 0
+        self._create_index = 0
+        self._pending_checked = set()
+        self._filter_job = None
+        self.summary_var = tk.StringVar(value="Nothing previewed yet.")
+        self._build()
+        self.after(80, self.refresh)
+
+    # -- construction ----------------------------------------------------
+    def _build(self):
+        self.btn_refresh = PillButton(self.actions, self.app, "Refresh",
+                                      lambda: self.refresh(True), "secondary",
+                                      bg=self.t.bg)
+        self.btn_refresh.pack(side="right")
+
+        body = self.body
+        body.columnconfigure(0, weight=3, minsize=400)
+        body.columnconfigure(1, weight=2, minsize=300)
+        body.rowconfigure(0, weight=1)
+
+        left = Card(body, self.app)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 14))
+        left.columnconfigure(0, weight=1)
+        left.rowconfigure(3, weight=1)
+
+        head = tk.Frame(left, bg=self.t.card)
+        head.grid(row=0, column=0, sticky="ew")
+        label(head, self.app, text="Albums", font="section",
+              bg=self.t.card).pack(side="left")
+        self.album_count = tk.StringVar(value="0 selected")
+        label(head, self.app, textvariable=self.album_count, font="caption",
+              fg="text2", bg=self.t.card).pack(side="right")
+
+        search_row = tk.Frame(left, bg=self.t.card)
+        search_row.grid(row=1, column=0, sticky="ew", pady=(10, 8))
+        search_row.columnconfigure(0, weight=1)
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", self._on_search_change)
+        self.search_field = Field(search_row, self.app, self.search_var,
+                                  bg=self.t.card, placeholder="Search albums")
+        self.search_field.grid(row=0, column=0, sticky="ew")
+        self.btn_all = PillButton(search_row, self.app, "Select all",
+                                  lambda: self._set_all_visible(True), "quiet",
+                                  bg=self.t.card, height=30)
+        self.btn_all.grid(row=0, column=1, padx=(8, 0))
+        self.btn_none = PillButton(search_row, self.app, "Clear",
+                                   lambda: self._set_all_visible(False), "quiet",
+                                   bg=self.t.card, height=30)
+        self.btn_none.grid(row=0, column=2, padx=(4, 0))
+
+        self.album_area = ScrollArea(left, self.app, bg=self.t.card,
+                                     style="Card.Vertical.TScrollbar")
+        self.album_area.grid(row=3, column=0, sticky="nsew")
+        self.album_inner = self.album_area.inner
+        self.album_empty = label(self.album_inner, self.app,
+                                 text="No albums yet. Download something first.",
+                                 font="caption", fg="text2", bg=self.t.card)
+
+        label(left, self.app,
+              text="Everything unchecked is deleted permanently.",
+              font="caption", fg="text2", bg=self.t.card).grid(
+            row=4, column=0, sticky="w", pady=(8, 0))
+
+        # Right column
+        right = tk.Frame(body, bg=self.t.bg)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.columnconfigure(0, weight=1)
+        right.rowconfigure(3, weight=1)
+
+        play_card = Card(right, self.app)
+        play_card.grid(row=0, column=0, sticky="new")
+        play_card.columnconfigure(0, weight=1)
+        play_card.rowconfigure(2, weight=0)
+        head = tk.Frame(play_card, bg=self.t.card)
+        head.grid(row=0, column=0, sticky="ew")
+        label(head, self.app, text="Playlists", font="section",
+              bg=self.t.card).pack(side="left")
+        self.playlist_count = tk.StringVar(value="0 selected")
+        label(head, self.app, textvariable=self.playlist_count, font="caption",
+              fg="text2", bg=self.t.card).pack(side="right")
+        label(play_card, self.app,
+              text="Checked playlists are kept with every track they use.",
+              font="caption", fg="text2", bg=self.t.card,
+              wraplength=290).grid(
+            row=1, column=0, sticky="w", pady=(2, 6))
+        self.playlist_area = ScrollArea(play_card, self.app, bg=self.t.card,
+                                        style="Card.Vertical.TScrollbar",
+                                        height=150)
+        self.playlist_area.grid(row=2, column=0, sticky="nsew")
+        self.playlist_inner = self.playlist_area.inner
+        self.playlist_empty = label(self.playlist_inner, self.app,
+                                    text="No playlists.", font="caption",
+                                    fg="text2", bg=self.t.card)
+
+        options = Card(right, self.app)
+        options.grid(row=1, column=0, sticky="ew", pady=(14, 0))
+        opt_row = tk.Frame(options, bg=self.t.card)
+        opt_row.pack(fill="x")
+        self.itunes_var = tk.BooleanVar(value=False)
+        Switch(opt_row, self.app, self.itunes_var, bg=self.t.card).pack(side="left")
+        opt_text = tk.Frame(opt_row, bg=self.t.card)
+        opt_text.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        label(opt_text, self.app, text="Update iTunes", font="body",
+              bg=self.t.card).pack(anchor="w")
+        label(opt_text, self.app,
+              text="Remove deleted tracks from iTunes afterwards.",
+              font="caption", fg="text2", bg=self.t.card,
+              wraplength=210).pack(anchor="w")
+
+        actions = tk.Frame(right, bg=self.t.bg)
+        actions.grid(row=2, column=0, sticky="ew", pady=(14, 0))
+        actions.columnconfigure(0, weight=1)
+        self.btn_preview = PillButton(actions, self.app, "Preview",
+                                      self.preview, "secondary", bg=self.t.bg)
+        self.btn_preview.grid(row=0, column=0, sticky="ew")
+        self.btn_delete = PillButton(actions, self.app,
+                                     "Delete unselected tracks",
+                                     self.delete_unselected, "danger_outline",
+                                     bg=self.t.bg)
+        self.btn_delete.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+
+        strip = tk.Frame(body, bg=self.t.card_alt, highlightthickness=1,
+                         highlightbackground=self.t.border)
+        strip.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+        summary = label(strip, self.app, textvariable=self.summary_var,
+                        font="caption", fg="text2", bg=self.t.card_alt,
+                        justify="left")
+        summary.pack(fill="x", padx=14, pady=10)
+        summary.bind("<Configure>", lambda e: summary.configure(
+            wraplength=max(e.width - 8, 280)))
+
+        self.run_controls = [self.btn_preview, self.btn_delete,
+                             self.btn_refresh]
+
+    # -- core ------------------------------------------------------------
     def _ensure_core(self):
         if self.core is not None:
             return True
@@ -451,58 +1620,47 @@ class LibraryManagerFrame(ttk.Frame):
             import library_manager as core
             import sync
         except Exception as exc:
-            self.load_error = exc
-            self.path_var.set("Library: unavailable")
-            self.summary_var.set(
-                f"Library manager unavailable: {type(exc).__name__}: {exc}")
-            for button in self.run_buttons:
-                try:
-                    button.configure(state="disabled")
-                except tk.TclError:
-                    pass
+            self.set_subtitle("Library unavailable")
+            self.summary_var.set(f"Library manager unavailable: {exc}")
             self.app.log(f"Library manager unavailable: {exc}", "err")
             return False
         self.core = core
         self.sync = sync
         return True
 
-    # -- catalogs -------------------------------------------------------
-    def refresh(self, announce=True):
-        if self.app.busy or not self.winfo_exists():
-            return
-        if not self._ensure_core():
+    # -- catalogs --------------------------------------------------------
+    def refresh(self, announce=False):
+        if self.app.busy or not self.winfo_exists() or not self._ensure_core():
             return
         checked = set(self.get_keep_album_texts())
         selected = set(self.get_selected_playlists())
-
         try:
             lib, playlists = self.core.load_state()
             album_items = self.core.album_catalog(lib)
             playlist_items = self.core.playlist_catalog(playlists, lib)
         except Exception as exc:
             self.summary_var.set(f"Could not load the library: {exc}")
-            self.app._fail("Could not load the library", exc)
+            self.app.fail("Could not load the library", exc)
             return
 
         self.lib = lib
         self.playlists = playlists
         self.album_items = album_items
         self.playlist_items = playlist_items
-        self.path_var.set(f"Library: {self.sync.MUSIC_DIR}")
-
-        self._rebuild_album_rows(checked)
+        tracks = len(lib.get("tracks", {}))
+        self.set_subtitle(
+            f"{tracks} track{'' if tracks == 1 else 's'} · "
+            f"{len(album_items)} album{'' if len(album_items) == 1 else 's'} · "
+            f"{len(playlist_items)} playlist{'' if len(playlist_items) == 1 else 's'}")
+        self._rebuild_albums(checked)
         self._rebuild_playlists(selected)
-
         if announce:
-            self.app.log(
-                f'Loaded {len(album_items)} '
-                f'album{"" if len(album_items) == 1 else "s"}, '
-                f'{len(playlist_items)} '
-                f'playlist{"" if len(playlist_items) == 1 else "s"}, '
-                f'{len(lib.get("tracks", {}))} tracks.', "muted")
+            self.app.log(f"Library loaded: {tracks} tracks, "
+                         f"{len(album_items)} albums, "
+                         f"{len(playlist_items)} playlists.", "muted")
 
-    def _rebuild_album_rows(self, checked):
-        self._album_generation += 1
+    def _rebuild_albums(self, checked):
+        self._generation += 1
         for row in self.album_rows:
             try:
                 row["widget"].destroy()
@@ -511,62 +1669,47 @@ class LibraryManagerFrame(ttk.Frame):
         self.album_rows = []
         self._create_index = 0
         self._pending_checked = set(checked or ())
-        try:
-            self.canvas.yview_moveto(0)
-        except tk.TclError:
-            pass
-        self._update_album_count()
-        self.after_idle(self._create_album_chunk)
+        for child in self.album_inner.winfo_children():
+            if child is not self.album_empty:
+                child.destroy()
+        self.album_empty.pack_forget()
+        if not self.album_items:
+            self.album_empty.pack(anchor="w", padx=12, pady=16)
+        self.album_area.scroll_top()
+        self._update_counts()
+        self.after_idle(self._create_chunk)
 
-    def _create_album_chunk(self):
-        gen = self._album_generation
-        if gen != self._album_generation or not self.winfo_exists():
+    def _create_chunk(self):
+        generation = self._generation
+        if generation != self._generation or not self.winfo_exists():
             return
-
         total = len(self.album_items)
         end = min(self._create_index + self.CHUNK, total)
         query = self.search_var.get().strip().lower()
-        new_rows = []
-
         for item in self.album_items[self._create_index:end]:
             text = self._album_selection(item)
-            label = (f'{item["artist"] or "Unknown artist"} '
-                     f'\u2014 {item["album"] or "Unknown album"} '
-                     f'({item["count"]})')
             var = tk.BooleanVar(value=text in self._pending_checked)
-            widget = ttk.Checkbutton(
-                self.album_inner, text=label, variable=var,
-                style="Album.TCheckbutton", command=self._update_album_count,
-            )
-            row = {
-                "text": text,
-                "var": var,
-                "visible": False,
-                "widget": widget,
-                "search": f'{item["artist"]} {item["album"]}'.lower(),
-            }
+            widget = CheckRow(
+                self.album_inner, self.app,
+                item["album"] or "Unknown album", var,
+                subtext=f'{item["artist"] or "Unknown artist"} · '
+                        f'{item["count"]} track{"" if item["count"] == 1 else "s"}',
+                command=self._update_counts, bg=self.t.card)
+            search = f'{item["artist"]} {item["album"]}'.lower()
+            row = {"text": text, "var": var, "widget": widget,
+                   "search": search, "visible": False}
             self.album_rows.append(row)
-            new_rows.append(row)
-
-        self._create_index = end
-        for row in new_rows:
-            if not query or query in row["search"]:
-                row["widget"].pack(fill="x")
+            if not query or query in search:
+                widget.pack(fill="x")
                 row["visible"] = True
-        self._update_album_count()
-
+        self._create_index = end
+        self._update_counts()
         if end < total:
-            try:
-                self.after(1, self._create_album_chunk)
-            except tk.TclError:
-                pass
+            self.after(1, self._create_chunk)
 
     def _album_selection(self, item):
-        sep = getattr(self.core, "ALBUM_SEP", "|")
-        return f'{item["artist"]}{sep}{item["album"]}'
-
-    def _row_matches(self, row, query):
-        return not query or query in row["search"]
+        separator_value = getattr(self.core, "ALBUM_SEP", "|")
+        return f'{item["artist"]}{separator_value}{item["album"]}'
 
     def _on_search_change(self, *_args):
         if self._filter_job is not None:
@@ -584,251 +1727,167 @@ class LibraryManagerFrame(ttk.Frame):
                 row["widget"].pack_forget()
                 row["visible"] = False
             for row in self.album_rows:
-                if self._row_matches(row, query):
+                if not query or query in row["search"]:
                     row["widget"].pack(fill="x")
                     row["visible"] = True
-            self.canvas.yview_moveto(0)
+            self.album_area.scroll_top()
         except tk.TclError:
             return
-        self._update_album_count()
+        self._update_counts()
 
     def _set_all_visible(self, value):
         query = self.search_var.get().strip().lower()
         for row in self.album_rows:
-            if self._row_matches(row, query):
+            if not query or query in row["search"]:
                 row["var"].set(bool(value))
-        self._update_album_count()
+        self._update_counts()
 
-    def _update_album_count(self):
+    def _update_counts(self):
         checked = sum(1 for row in self.album_rows if row["var"].get())
-        total = len(self.album_items)
         shown = sum(1 for row in self.album_rows if row["visible"])
         text = f"{checked} selected"
-        if shown != total:
-            text += f" \u00b7 {shown} shown"
-        try:
-            self.album_count_label.configure(text=text)
-        except tk.TclError:
-            pass
+        if shown != len(self.album_items):
+            text += f" · {shown} shown"
+        self.album_count.set(text)
+        selected = self.get_selected_playlists()
+        self.playlist_count.set(f"{len(selected)} selected")
+        self.btn_delete.set_enabled(
+            not self.app.busy and bool(checked or selected))
 
     def get_keep_album_texts(self):
         return [row["text"] for row in self.album_rows if row["var"].get()]
 
     def _rebuild_playlists(self, selected_files):
-        try:
-            self.playlist_list.delete(0, "end")
-        except tk.TclError:
-            return
-        self._playlist_files = []
+        for row in self.playlist_rows:
+            try:
+                row["widget"].destroy()
+            except Exception:
+                pass
+        self.playlist_rows = []
+        self.playlist_empty.pack_forget()
+        if not self.playlist_items:
+            self.playlist_empty.pack(anchor="w", padx=12, pady=14)
         for item in self.playlist_items:
-            self.playlist_list.insert(
-                "end", f'{item["name"]} ({item["mapped"]}/{item["count"]})')
-            self._playlist_files.append(item["filename"])
-        first = None
-        for index, filename in enumerate(self._playlist_files):
-            if filename in selected_files:
-                self.playlist_list.selection_set(index)
-                if first is None:
-                    first = index
-        if first is not None:
-            self.playlist_list.see(first)
-        self._update_playlist_count()
-
-    def _on_playlist_select(self, _event=None):
-        self._update_playlist_count()
-
-    def _update_playlist_count(self):
-        try:
-            count = len(self.playlist_list.curselection())
-        except tk.TclError:
-            count = 0
-        try:
-            self.playlist_count_label.configure(text=f"{count} selected")
-        except tk.TclError:
-            pass
+            var = tk.BooleanVar(value=item["filename"] in selected_files)
+            widget = CheckRow(
+                self.playlist_inner, self.app, item["name"], var,
+                subtext=f'{item["mapped"]}/{item["count"]} tracks · '
+                        f'{item["filename"]}',
+                command=self._update_counts, bg=self.t.card)
+            widget.pack(fill="x")
+            self.playlist_rows.append({"filename": item["filename"],
+                                       "var": var, "widget": widget})
+        self._update_counts()
 
     def get_selected_playlists(self):
-        try:
-            indexes = self.playlist_list.curselection()
-        except tk.TclError:
-            return []
-        return [self._playlist_files[i] for i in indexes
-                if i < len(self._playlist_files)]
+        return [row["filename"] for row in self.playlist_rows if row["var"].get()]
 
-    # -- preview --------------------------------------------------------
-    def preview(self):
-        if self.app.busy or not self._ensure_core():
-            return
+    # -- preview ---------------------------------------------------------
+    def _build_plan(self):
         albums = self.get_keep_album_texts()
         playlists = self.get_selected_playlists()
         if not albums and not playlists:
             messagebox.showinfo(
                 "Nothing selected",
-                "Tick at least one album or playlist to keep, then preview "
-                "again.", parent=self.winfo_toplevel())
-            return
-
-        self.configure(cursor="watch")
-        try:
-            lib, playlist_state = self.core.load_state()
-            plan = self.core.plan_prune(lib, playlist_state, albums, playlists)
-        except Exception as exc:
-            self.configure(cursor="")
-            self.summary_var.set(f"Preview failed: {exc}")
-            self.app._fail("Preview failed", exc)
-            return
-        self.configure(cursor="")
-
-        self._log_plan(plan, playlist_state)
-        self.summary_var.set(
-            f'Preview: keep {len(plan["kept"])} tracks \u00b7 move '
-            f'{len(plan["moved"])} files '
-            f'({_fmt_mb(plan["moved_bytes"])}) \u00b7 '
-            f'{len(plan["missing"])} missing \u00b7 nothing changed.')
-        self.app.log("Preview only \u2014 nothing was written.", "muted")
-
-    def _log_plan(self, plan, playlist_state):
-        log = self.app.log
-        selected_albums = len(plan["keep_album_texts"])
-        log()
-        log("LIBRARY PREVIEW \u00b7 nothing has been changed", "head")
-        log(f'Kept tracks:       {len(plan["kept"])}')
-        log(f'Move to archive:   {len(plan["moved"])} files '
-            f'({_fmt_mb(plan["moved_bytes"])})')
-        log(f'Missing files:     {len(plan["missing"])}')
-        log(f'Matched albums:    {len(plan["matched_albums"])} of '
-            f'{selected_albums} selected')
-        log(f'Kept playlists:    {len(plan["kept_playlists"])} of '
-            f'{len(playlist_state)}')
-
-        if plan["matched_albums"]:
-            log("Albums kept:", "muted")
-            for line in plan["matched_albums"][:MAX_LISTED_LINES]:
-                log(f"  \u2022 {line}")
-            extra = len(plan["matched_albums"]) - MAX_LISTED_LINES
-            if extra > 0:
-                log(f"  \u2026 {extra} more", "muted")
-        if plan["kept_playlists"]:
-            log("Playlists kept:", "muted")
-            for filename in plan["kept_playlists"][:MAX_LISTED_LINES]:
-                data = playlist_state.get(filename, {})
-                log(f'  \u2022 {data.get("name", filename)} [{filename}]')
-            extra = len(plan["kept_playlists"]) - MAX_LISTED_LINES
-            if extra > 0:
-                log(f"  \u2026 {extra} more", "muted")
-        if plan["warnings"]:
-            log(f'Warnings ({len(plan["warnings"])}):', "warn")
-            for warning in plan["warnings"][:20]:
-                log(f"  ! {warning}", "warn")
-            extra = len(plan["warnings"]) - 20
-            if extra > 0:
-                log(f"  \u2026 {extra} more", "muted")
-        if plan["moved"]:
-            shown = min(len(plan["moved"]), PREVIEW_TRACK_LIMIT)
-            log(f"First {shown} of {len(plan['moved'])} tracks to move:",
-                "muted")
-            for item in plan["moved"][:PREVIEW_TRACK_LIMIT]:
-                log(f'  {item["artist"] or "?"} \u2014 '
-                    f'{item["title"] or item["path"]}')
-            extra = len(plan["moved"]) - PREVIEW_TRACK_LIMIT
-            if extra > 0:
-                log(f"  \u2026 {extra} more", "muted")
-        if plan["missing"]:
-            log(f'Missing files ({len(plan["missing"])}):', "warn")
-            for item in plan["missing"][:10]:
-                log(f'  {item["artist"] or "?"} \u2014 '
-                    f'{item["title"] or item["path"]}', "warn")
-            extra = len(plan["missing"]) - 10
-            if extra > 0:
-                log(f"  \u2026 {extra} more", "muted")
-
-    # -- prune ----------------------------------------------------------
-    def prune(self):
-        if self.app.busy or not self._ensure_core():
-            return
-        albums = self.get_keep_album_texts()
-        playlists = self.get_selected_playlists()
-        if not albums and not playlists:
-            messagebox.showinfo(
-                "Nothing selected",
-                "Tick at least one album or playlist to keep before pruning.",
+                "Tick at least one album or playlist to keep first.",
                 parent=self.winfo_toplevel())
-            return
-        itunes = bool(self.itunes_var.get())
-
+            return None
         self.configure(cursor="watch")
         try:
-            lib, playlist_state = self.core.load_state()
-            plan = self.core.plan_prune(lib, playlist_state, albums, playlists)
+            lib, state = self.core.load_state()
+            plan = self.core.plan_prune(lib, state, albums, playlists)
         except Exception as exc:
             self.configure(cursor="")
-            self.summary_var.set(f"Cannot prune: {exc}")
-            self.app._fail("Cannot prune", exc)
-            return
+            self.summary_var.set(f"Could not plan the change: {exc}")
+            self.app.fail("Could not plan the change", exc)
+            return None
         self.configure(cursor="")
+        return plan
 
-        retiring = max(len(playlist_state) - len(plan["kept_playlists"]), 0)
-        summary_text = (
+    def preview(self):
+        if self.app.busy:
+            return
+        plan = self._build_plan()
+        if plan is None:
+            return
+        log = self.app.log
+        log()
+        log("LIBRARY PREVIEW · nothing has been changed", "head")
+        log(f'Kept tracks:      {len(plan["kept"])}')
+        log(f'Delete:           {len(plan["deleted"])} files '
+            f'({_fmt_mb(plan["deleted_bytes"])})', "warn")
+        log(f'Missing files:    {len(plan["missing"])}')
+        log(f'Kept playlists:   {len(plan["kept_playlists"])} of '
+            f'{len(self.playlists)}')
+        for line in plan["matched_albums"][:MAX_LISTED]:
+            log(f'  • {line}')
+        for filename in plan["kept_playlists"][:MAX_LISTED]:
+            log(f'  • {filename}')
+        for warning in plan["warnings"][:10]:
+            log(f'  ! {warning}', "warn")
+        for item in plan["deleted"][:MAX_LISTED]:
+            log(f'  – {item["artist"] or "?"} — {item["title"]}', "muted")
+        remaining = len(plan["deleted"]) - MAX_LISTED
+        if remaining > 0:
+            log(f'  … {remaining} more', "muted")
+        self.summary_var.set(
+            f'Preview: keep {len(plan["kept"])} tracks · delete '
+            f'{len(plan["deleted"])} ({_fmt_mb(plan["deleted_bytes"])}) · '
+            f'{len(plan["missing"])} missing · nothing changed.')
+        log("Preview only — nothing was deleted.", "muted")
+
+    # -- delete ----------------------------------------------------------
+    def delete_unselected(self):
+        if self.app.busy:
+            return
+        plan = self._build_plan()
+        if plan is None:
+            return
+        retiring = len(plan["retired_playlists"])
+        message = (
+            f'Permanently delete {len(plan["deleted"])} tracks '
+            f'({_fmt_mb(plan["deleted_bytes"])})?\n\n'
             f'Keep {len(plan["kept"])} tracks.\n'
-            f'Move {len(plan["moved"])} files '
-            f'({_fmt_mb(plan["moved_bytes"])}) into a new archive folder.\n'
-            f'Mark {len(plan["missing"])} missing file(s) as gone.\n'
-            f'Retire {retiring} playlist(s) that are not kept.\n'
-            f'iTunes cleanup: {"on" if itunes else "off"}.\n\n'
-            "Files are archived, not deleted \u2014 Restore archive can undo "
-            "this.\n\nProceed?"
         )
+        if retiring:
+            message += f"Also remove {retiring} playlist(s) that are not selected.\n"
+        message += "\nThis cannot be undone."
         try:
             proceed = messagebox.askyesno(
-                "Prune library", summary_text, parent=self.winfo_toplevel(),
-                icon="warning", default="no")
+                "Delete permanently", message,
+                parent=self.winfo_toplevel(), icon="warning", default="no")
         except tk.TclError:
             return
         if not proceed:
-            self.app.log("Prune cancelled.", "muted")
-            self.summary_var.set("Prune cancelled.")
+            self.app.log("Delete cancelled.", "muted")
+            self.summary_var.set("Delete cancelled. Nothing changed.")
             return
 
+        lib, state = self.core.load_state()
         self.app.run_task(
-            "Pruning library\u2026",
-            lambda: self.core.execute_prune(lib, playlist_state, plan,
-                                            itunes=itunes),
-            self._after_prune,
+            "Deleting tracks…",
+            lambda: self.core.execute_prune(lib, state, plan,
+                                            itunes=bool(self.itunes_var.get())),
+            self._after_delete,
         )
 
-    def _after_prune(self, status, payload):
+    def _after_delete(self, status, payload):
         if status != "ok":
-            self.summary_var.set("Prune failed.")
-            self.app._fail("Prune failed", payload)
+            self.summary_var.set("Delete failed.")
+            self.app.fail("Delete failed", payload)
             return
         report = payload or {}
-        archive = report.get("archive", "?")
         log = self.app.log
         log()
-        log("LIBRARY PRUNE COMPLETE", "head")
-        log(f"Archive: {archive}", "ok")
-        log(f'Kept {len(report.get("kept", []))} \u00b7 '
-            f'Moved {len(report.get("moved", []))} \u00b7 '
-            f'Missing {len(report.get("missing", []))}')
-        log(f'Kept albums: {len(report.get("keep_albums") or [])} \u00b7 '
-            f'Kept playlists: {len(report.get("keep_playlists") or [])}')
-
-        keep_albums = report.get("keep_albums") or []
-        if keep_albums:
-            for line in keep_albums[:MAX_LISTED_LINES]:
-                log(f"  \u2022 {line}")
-            if len(keep_albums) > MAX_LISTED_LINES:
-                log(f"  \u2026 {len(keep_albums) - MAX_LISTED_LINES} more",
-                    "muted")
-
-        warnings = report.get("warnings") or []
-        if warnings:
-            log(f"Warnings ({len(warnings)}):", "warn")
-            for warning in warnings[:20]:
-                log(f"  ! {warning}", "warn")
-            if len(warnings) > 20:
-                log(f"  \u2026 {len(warnings) - 20} more", "muted")
-
+        log("LIBRARY UPDATED", "head")
+        log(f'Kept {len(report.get("kept", []))} · '
+            f'deleted {len(report.get("deleted", []))} · '
+            f'missing {len(report.get("missing", []))}', "ok")
+        errors = report.get("errors") or []
+        if errors:
+            log(f'{len(errors)} file(s) could not be deleted:', "warn")
+            for item in errors[:10]:
+                log(f'  ! {item.get("path")} — {item.get("error")}', "warn")
         itunes = report.get("itunes")
         if itunes is None:
             log("iTunes: not touched.", "muted")
@@ -836,413 +1895,89 @@ class LibraryManagerFrame(ttk.Frame):
             log(f'iTunes error: {itunes["error"]}', "warn")
         else:
             log(f"iTunes: {_short_json(itunes)}", "ok")
-
         self.summary_var.set(
-            f'Pruned. Archived {len(report.get("moved", []))} files to '
-            f'{archive}. Kept {len(report.get("kept", []))} tracks.')
-        self.refresh(announce=False)
-        self.app.log("Catalogs refreshed.", "muted")
+            f'Deleted {len(report.get("deleted", []))} tracks '
+            f'({_fmt_mb(report.get("deleted_bytes", 0))}). '
+            f'Kept {len(report.get("kept", []))}.')
+        self.refresh()
+        self.app.log("Library refreshed.", "muted")
 
-    # -- restore --------------------------------------------------------
-    def restore(self):
-        if self.app.busy or not self._ensure_core():
-            return
-        try:
-            path = filedialog.askdirectory(
-                parent=self.winfo_toplevel(),
-                title="Choose a BrainzPod archive folder",
-                initialdir=self.sync.MUSIC_DIR,
-                mustexist=True,
-            )
-        except Exception as exc:
-            self.app._fail("Could not open the folder picker", exc)
-            return
-        if not path:
-            return
-
-        itunes = bool(self.itunes_var.get())
-        try:
-            proceed = messagebox.askyesno(
-                "Restore archive",
-                f"Restore archived tracks from:\n{path}\n\n"
-                "Playlist backups are copied beside the current playlists.\n"
-                f'iTunes cleanup: {"on" if itunes else "off"}.\n\nProceed?',
-                parent=self.winfo_toplevel(), icon="warning", default="no")
-        except tk.TclError:
-            return
-        if not proceed:
-            self.app.log("Restore cancelled.", "muted")
-            self.summary_var.set("Restore cancelled.")
-            return
-
-        self.app.run_task(
-            "Restoring archive\u2026",
-            lambda: self.core.restore_archive(path, itunes=itunes),
-            self._after_restore,
-        )
-
-    def _after_restore(self, status, payload):
-        if status != "ok":
-            self.summary_var.set("Restore failed.")
-            self.app._fail("Restore failed", payload)
-            return
-        result = payload or {}
-        restored = result.get("restored", 0)
-        skipped = result.get("skipped", 0)
-        log = self.app.log
-        log()
-        log("LIBRARY RESTORE COMPLETE", "head")
-        log(f"Restored {restored} \u00b7 Skipped {skipped}", "ok")
-        itunes = result.get("itunes")
-        if itunes is None:
-            log("iTunes: not touched.", "muted")
-        elif isinstance(itunes, dict) and itunes.get("error"):
-            log(f'iTunes error: {itunes["error"]}', "warn")
-        else:
-            log(f"iTunes: {_short_json(itunes)}", "ok")
-        self.summary_var.set(
-            f"Restored {restored} tracks ({skipped} skipped).")
-        self.refresh(announce=False)
-        self.app.log("Catalogs refreshed.", "muted")
+    def on_show(self):
+        self._update_counts()
 
 
-# ---------------------------------------------------------------------------
-# Download tab
-# ---------------------------------------------------------------------------
-class DownloadTab(ttk.Frame):
+class ToolsPage(Page):
+    ACTIONS = [
+        ("Import to iTunes", "Sync the library and playlists into iTunes.",
+         "Import", "import"),
+        ("Migrate library", "Normalise and move loose folders into the Library.",
+         "Migrate…", "migrate"),
+        ("Migrate dry run", "Report what migration would move, write nothing.",
+         "Dry run", "migrate_dry"),
+        ("Watch folder", "Poll for new files until you press Cancel in Activity.",
+         "Start watching", "watch"),
+    ]
+
     def __init__(self, master, app):
-        super().__init__(master, padding=(16, 14))
-        self.app = app
-        self.run_buttons = []
-        self.song_var = tk.StringVar()
-        self.album_var = tk.StringVar()
-        self.skip_lyrics = tk.BooleanVar(value=False)
+        super().__init__(master, app, "Tools",
+                         "Maintenance tasks, streamed to Activity.")
+        self.run_controls = []
         self._build()
 
     def _build(self):
-        ttk.Label(self, text="Download music",
-                  style="H1.TLabel").pack(anchor="w")
-        ttk.Label(
-            self,
-            text="Adds a song or album to the BrainzPod library through "
-                 "sync.py. Output streams to the Log tab.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 12))
-
-        card = ttk.Frame(self, style="Card.TFrame", padding=16)
+        card = Card(self.body, self.app)
         card.pack(fill="x")
-        card.columnconfigure(1, weight=1)
+        for index, (title, description, button_text, key) in enumerate(self.ACTIONS):
+            row = tk.Frame(card, bg=self.t.card)
+            row.pack(fill="x", pady=(0 if index == 0 else 14, 0))
+            text_wrap = tk.Frame(row, bg=self.t.card)
+            text_wrap.pack(side="left", fill="x", expand=True)
+            label(text_wrap, self.app, text=title, font="body_bold",
+                  bg=self.t.card).pack(anchor="w")
+            label(text_wrap, self.app, text=description, font="caption",
+                  fg="text2", bg=self.t.card).pack(anchor="w", pady=(1, 0))
+            button = PillButton(row, self.app, button_text,
+                                lambda k=key: self._run(k), "secondary",
+                                bg=self.t.card)
+            button.pack(side="right", padx=(16, 0))
+            self.run_controls.append(button)
+            if index < len(self.ACTIONS) - 1:
+                separator(card, self.app, pady=(14, 0))
 
-        ttk.Label(card, text="Song", style="CardTitle.TLabel").grid(
-            row=0, column=0, sticky="w", pady=(0, 10))
-        song_entry = ttk.Entry(card, textvariable=self.song_var)
-        song_entry.grid(row=0, column=1, sticky="ew", padx=(12, 12),
-                        pady=(0, 10))
-        self.btn_song = ttk.Button(card, text="Download song",
-                                   style="Accent.TButton",
-                                   command=self.download_song)
-        self.btn_song.grid(row=0, column=2, sticky="e", pady=(0, 10))
+        label(self.body, self.app,
+              text="Import and Migrate write to the library and iTunes. "
+                   "Dry run is always safe.",
+              font="caption", fg="text2").pack(anchor="w", pady=(14, 0))
 
-        ttk.Label(card, text="Album", style="CardTitle.TLabel").grid(
-            row=1, column=0, sticky="w")
-        album_entry = ttk.Entry(card, textvariable=self.album_var)
-        album_entry.grid(row=1, column=1, sticky="ew", padx=(12, 12))
-        self.btn_album = ttk.Button(card, text="Download album",
-                                    command=self.download_album)
-        self.btn_album.grid(row=1, column=2, sticky="e")
-
-        ttk.Checkbutton(
-            card, text="Skip lyrics (--no-lyrics)",
-            variable=self.skip_lyrics, style="Card.TCheckbutton",
-        ).grid(row=2, column=0, columnspan=3, sticky="w", pady=(12, 0))
-
-        ttk.Label(
-            self,
-            text="Tip: press Enter in an entry to start. Only one command "
-                 "runs at a time; use Cancel on the Log tab to stop it.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(12, 0))
-
-        song_entry.bind("<Return>", lambda _e: self.download_song())
-        album_entry.bind("<Return>", lambda _e: self.download_album())
-        self.run_buttons = [self.btn_song, self.btn_album]
-
-    def download_song(self):
-        query = self.song_var.get().strip()
-        if not query:
-            messagebox.showinfo("Song name needed",
-                                "Type a song name first.",
-                                parent=self.winfo_toplevel())
-            return
-        args = ["song", query]
-        if self.skip_lyrics.get():
-            args.append("--no-lyrics")
-        self.app.run_command(args, f'Download song "{query}"')
-
-    def download_album(self):
-        query = self.album_var.get().strip()
-        if not query:
-            messagebox.showinfo("Album name needed",
-                                "Type an album name first.",
-                                parent=self.winfo_toplevel())
-            return
-        args = ["album", query]
-        if self.skip_lyrics.get():
-            args.append("--no-lyrics")
-        self.app.run_command(args, f'Download album "{query}"')
+    def _run(self, key):
+        if key == "import":
+            self.app.run_command(["import"], "Import to iTunes")
+        elif key == "migrate":
+            try:
+                proceed = messagebox.askyesno(
+                    "Migrate library",
+                    "Move loose folders into the Library and update the "
+                    "manifest and iTunes?\n\nRun Migrate dry run first if you "
+                    "want a preview.",
+                    parent=self.winfo_toplevel(), icon="warning",
+                    default="no")
+            except tk.TclError:
+                return
+            if not proceed:
+                self.app.log("Migrate cancelled.", "muted")
+                return
+            self.app.run_command(["migrate"], "Migrate library")
+        elif key == "migrate_dry":
+            self.app.run_command(["migrate", "--dry-run"],
+                                 "Migrate library (dry run)")
+        elif key == "watch":
+            self.app.run_command(["watch"], "Watch music folder")
 
 
-# ---------------------------------------------------------------------------
-# Playlists tab
-# ---------------------------------------------------------------------------
-class PlaylistsTab(ttk.Frame):
+class SettingsPage(Page):
     def __init__(self, master, app):
-        super().__init__(master, padding=(16, 14))
-        self.app = app
-        self.run_buttons = []
-        default_limit = _read_config_silent().get("playlist_limit", 20)
-        try:
-            default_limit = max(int(default_limit), 1)
-        except (TypeError, ValueError):
-            default_limit = 20
-        self.limit_var = tk.StringVar(value=str(default_limit))
-        self.artist_var = tk.StringVar()
-        self.skip_lyrics = tk.BooleanVar(value=False)
-        self._build()
-
-    def _build(self):
-        ttk.Label(self, text="Last.fm playlists",
-                  style="H1.TLabel").pack(anchor="w")
-        ttk.Label(
-            self,
-            text="Every button runs one non-interactive sync.py command; "
-                 "there are no console menus or prompts.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 12))
-
-        stations = ttk.Frame(self, style="Card.TFrame", padding=14)
-        stations.pack(fill="x")
-        stations.columnconfigure(0, weight=1)
-        stations.columnconfigure(1, weight=1)
-        ttk.Label(stations, text="Stations", style="CardTitle.TLabel").grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 8))
-        self._station_buttons = []
-        for index, (label, flag) in enumerate(STATIONS):
-            button = ttk.Button(
-                stations, text=label,
-                command=lambda f=flag, l=label: self.run_station(f, l))
-            button.grid(row=1 + index // 2, column=index % 2, sticky="ew",
-                        padx=(0, 6) if index % 2 == 0 else (6, 0),
-                        pady=(0, 6))
-            self._station_buttons.append(button)
-
-        options = ttk.Frame(self, style="Card.TFrame", padding=14)
-        options.pack(fill="x", pady=(10, 0))
-        options.columnconfigure(2, weight=1)
-        ttk.Label(options, text="Limit", style="CardTitle.TLabel").grid(
-            row=0, column=0, sticky="w")
-        self.limit_box = ttk.Spinbox(options, from_=1, to=999, increment=5,
-                                     width=6, textvariable=self.limit_var)
-        self.limit_box.grid(row=0, column=1, sticky="w", padx=(12, 8))
-        ttk.Label(options, text="tracks per playlist",
-                  style="CardMuted.TLabel").grid(row=0, column=2,
-                                                 sticky="w")
-        ttk.Checkbutton(
-            options, text="Skip lyrics (--no-lyrics)",
-            variable=self.skip_lyrics, style="Card.TCheckbutton",
-        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(10, 0))
-
-        artist = ttk.Frame(self, style="Card.TFrame", padding=14)
-        artist.pack(fill="x", pady=(10, 0))
-        artist.columnconfigure(1, weight=1)
-        ttk.Label(artist, text="Artist radio",
-                  style="CardTitle.TLabel").grid(row=0, column=0, sticky="w",
-                                                 columnspan=3, pady=(0, 8))
-        ttk.Label(artist, text="Artist", style="CardMuted.TLabel").grid(
-            row=1, column=0, sticky="w")
-        self.artist_entry = ttk.Entry(artist, textvariable=self.artist_var)
-        self.artist_entry.grid(row=1, column=1, sticky="ew", padx=(12, 12))
-        self.btn_artist = ttk.Button(artist, text="Artist radio",
-                                     command=self.run_artist)
-        self.btn_artist.grid(row=1, column=2, sticky="e")
-
-        maintenance = ttk.Frame(self, style="Card.TFrame", padding=14)
-        maintenance.pack(fill="x", pady=(10, 0))
-        maintenance.columnconfigure(0, weight=1)
-        self.btn_refresh_lyrics = ttk.Button(
-            maintenance, text="Refresh all lyrics",
-            command=self.refresh_all_lyrics)
-        self.btn_refresh_lyrics.grid(row=0, column=0, sticky="w")
-        ttk.Label(
-            maintenance,
-            text="Re-fetches synced lyrics for every library track. "
-                 "Uses --refresh-all-lyrics.",
-            style="CardMuted.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(6, 0))
-
-        self.artist_entry.bind("<Return>", lambda _e: self.run_artist())
-        self.run_buttons = list(self._station_buttons) + [
-            self.btn_artist, self.btn_refresh_lyrics]
-
-    def set_limit(self, value):
-        self.limit_var.set(str(value))
-
-    def _limit(self):
-        text = self.limit_var.get().strip()
-        if not text.isdigit():
-            raise ValueError("Limit must be a whole number.")
-        value = int(text)
-        if value < 1:
-            raise ValueError("Limit must be at least 1.")
-        return value
-
-    def _station_args(self, flag):
-        try:
-            limit = self._limit()
-        except ValueError as exc:
-            messagebox.showwarning("Invalid limit", str(exc),
-                                   parent=self.winfo_toplevel())
-            return None
-        args = [flag, "--limit", str(limit)]
-        if self.skip_lyrics.get():
-            args.append("--no-lyrics")
-        return args
-
-    def run_station(self, flag, label):
-        args = self._station_args(flag)
-        if args is None:
-            return
-        self.app.run_command(args, f"{label} playlist")
-
-    def run_artist(self):
-        artist = self.artist_var.get().strip()
-        if not artist:
-            messagebox.showinfo("Artist needed",
-                                "Type an artist name first.",
-                                parent=self.winfo_toplevel())
-            return
-        try:
-            limit = self._limit()
-        except ValueError as exc:
-            messagebox.showwarning("Invalid limit", str(exc),
-                                   parent=self.winfo_toplevel())
-            return
-        args = ["--artist", artist, "--limit", str(limit)]
-        if self.skip_lyrics.get():
-            args.append("--no-lyrics")
-        self.app.run_command(args, f'Artist radio "{artist}"')
-
-    def refresh_all_lyrics(self):
-        self.app.run_command(["--refresh-all-lyrics"],
-                             "Refresh all lyrics")
-
-
-# ---------------------------------------------------------------------------
-# Tools tab
-# ---------------------------------------------------------------------------
-class ToolsTab(ttk.Frame):
-    """Non-interactive sync.py maintenance modes."""
-
-    def __init__(self, master, app):
-        super().__init__(master, padding=(16, 14))
-        self.app = app
-        self.run_buttons = []
-        self._build()
-
-    def _build(self):
-        ttk.Label(self, text="Tools", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(
-            self,
-            text="Maintenance modes from sync.py. Output streams to the Log "
-                 "tab; Cancel there stops Watch folder or any running command.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 12))
-
-        card = ttk.Frame(self, style="Card.TFrame", padding=16)
-        card.pack(fill="x")
-        card.columnconfigure(0, weight=1)
-
-        self.btn_import = self._add_action(
-            card, 0, "Import to iTunes",
-            "Syncs the current library and playlists into iTunes.",
-            "Import", self.import_to_itunes, last=False)
-        self.btn_migrate = self._add_action(
-            card, 3, "Migrate library",
-            "Normalises and moves loose album folders into the canonical "
-            "Library. Asks for confirmation before it runs.",
-            "Migrate\u2026", self.migrate_library, last=False)
-        self.btn_migrate_dry = self._add_action(
-            card, 6, "Migrate (dry run)",
-            "Reports what migration would move without changing or deleting "
-            "anything.",
-            "Dry run", self.migrate_dry_run, last=False)
-        self.btn_watch = self._add_action(
-            card, 9, "Watch folder",
-            "Polls the music folder for new files and imports them. Runs "
-            "until you press Cancel on the Log tab.",
-            "Start watching", self.watch_folder, last=True)
-
-        ttk.Label(
-            self,
-            text="Migrate (dry run) is safe to use any time. Import to iTunes "
-                 "and Migrate write to the library and iTunes.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(12, 0))
-
-        self.run_buttons = [self.btn_import, self.btn_migrate,
-                            self.btn_migrate_dry, self.btn_watch]
-
-    def _add_action(self, card, row, title, description, button_text, command,
-                    last=False):
-        ttk.Label(card, text=title, style="CardTitle.TLabel").grid(
-            row=row, column=0, sticky="w")
-        button = ttk.Button(card, text=button_text, command=command)
-        button.grid(row=row, column=1, rowspan=2, sticky="e",
-                    padx=(16, 0), pady=(0, 4))
-        ttk.Label(card, text=description, style="CardMuted.TLabel",
-                  wraplength=640, justify="left").grid(
-            row=row + 1, column=0, sticky="w", pady=(2, 10 if last else 4))
-        if not last:
-            ttk.Separator(card, orient="horizontal").grid(
-                row=row + 2, column=0, columnspan=2, sticky="ew",
-                pady=(0, 10))
-        return button
-
-    def import_to_itunes(self):
-        self.app.run_command(["import"], "Import to iTunes")
-
-    def migrate_library(self):
-        try:
-            proceed = messagebox.askyesno(
-                "Migrate library",
-                "Normalise and move loose album folders into the canonical "
-                "Library, then update the manifest and iTunes.\n\n"
-                "Run Migrate (dry run) first if you want a preview.\n\n"
-                "Proceed?",
-                parent=self.winfo_toplevel(), icon="warning", default="no")
-        except tk.TclError:
-            return
-        if not proceed:
-            self.app.log("Migrate cancelled.", "muted")
-            return
-        self.app.run_command(["migrate"], "Migrate library")
-
-    def migrate_dry_run(self):
-        self.app.run_command(["migrate", "--dry-run"],
-                             "Migrate library (dry run)")
-
-    def watch_folder(self):
-        self.app.run_command(["watch"], "Watch music folder")
-
-
-# ---------------------------------------------------------------------------
-# Settings tab
-# ---------------------------------------------------------------------------
-class SettingsTab(ttk.Frame):
-    def __init__(self, master, app):
-        super().__init__(master, padding=(16, 14))
-        self.app = app
-        self.run_buttons = []
+        super().__init__(master, app, "Settings",
+                         "Saved to config.json; secrets are never shown.")
         self.music_dir_var = tk.StringVar()
         self.limit_var = tk.StringVar(value="20")
         self.embed_var = tk.BooleanVar(value=True)
@@ -1251,140 +1986,120 @@ class SettingsTab(ttk.Frame):
         self.itunes_var = tk.BooleanVar(value=True)
         self.lastfm_var = tk.StringVar()
         self.listenbrainz_var = tk.StringVar()
-        self.status_var = tk.StringVar(value="Load settings to begin.")
+        self.status_var = tk.StringVar(value="")
         self._build()
         self.reload()
 
     def _build(self):
-        ttk.Label(self, text="Settings", style="H1.TLabel").pack(anchor="w")
-        ttk.Label(
-            self,
-            text="Edits config.json in place. Unknown keys and secrets are "
-                 "preserved and never displayed here.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 12))
+        area = ScrollArea(self.body, self.app, bg=self.t.bg)
+        area.pack(fill="both", expand=True)
+        holder = area.inner
+        holder.columnconfigure(0, weight=1)
+        self._build_library_card(holder)
+        self._build_behaviour_card(holder)
+        self._build_accounts_card(holder)
+        tk.Frame(holder, bg=self.t.bg, height=8).pack()
 
-        columns = ttk.Frame(self)
-        columns.pack(fill="both", expand=True)
-        columns.columnconfigure(0, weight=3, minsize=420)
-        columns.columnconfigure(1, weight=2, minsize=340)
-        columns.rowconfigure(0, weight=1)
-        self._build_library_card(columns)
-        self._build_filters_card(columns)
-
-        footer = ttk.Frame(self)
-        footer.pack(fill="x", pady=(10, 0))
-        footer.columnconfigure(2, weight=1)
-        self.btn_save = ttk.Button(footer, text="Save settings",
-                                   style="Accent.TButton",
-                                   command=self.save)
-        self.btn_save.grid(row=0, column=0, sticky="w")
-        ttk.Button(footer, text="Reload", command=self.reload).grid(
-            row=0, column=1, sticky="w", padx=(8, 0))
-        ttk.Label(footer, textvariable=self.status_var,
-                  style="Muted.TLabel").grid(row=0, column=2, sticky="e")
-        self.run_buttons = [self.btn_save]
+        footer = tk.Frame(self.body, bg=self.t.bg)
+        footer.pack(fill="x", pady=(14, 0))
+        self.btn_save = PillButton(footer, self.app, "Save changes", self.save,
+                                   "primary", bg=self.t.bg)
+        self.btn_save.pack(side="left")
+        PillButton(footer, self.app, "Reload", self.reload, "secondary",
+                   bg=self.t.bg).pack(side="left", padx=(8, 0))
+        label(footer, self.app, textvariable=self.status_var, font="caption",
+              fg="text2", bg=self.t.bg).pack(side="right")
+        self.run_controls = [self.btn_save]
 
     def _build_library_card(self, parent):
-        card = ttk.Frame(parent, style="Card.TFrame", padding=14)
-        card.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        card = Card(parent, self.app)
+        card.pack(fill="x")
         card.columnconfigure(0, weight=1)
+        label(card, self.app, text="Library", font="section",
+              bg=self.t.card).grid(row=0, column=0, sticky="w")
+        label(card, self.app, text="Music folder", font="caption", fg="text2",
+              bg=self.t.card).grid(row=1, column=0, sticky="w", pady=(10, 4))
+        field_row = tk.Frame(card, bg=self.t.card)
+        field_row.grid(row=2, column=0, sticky="ew")
+        field_row.columnconfigure(0, weight=1)
+        Field(field_row, self.app, self.music_dir_var,
+              bg=self.t.card).grid(row=0, column=0, sticky="ew")
+        PillButton(field_row, self.app, "Browse…", self.browse_music_dir,
+                   "secondary", bg=self.t.card).grid(row=0, column=1,
+                                                     padx=(8, 0))
+        PillButton(field_row, self.app, "Open", self.open_library, "quiet",
+                   bg=self.t.card).grid(row=0, column=2, padx=(4, 0))
 
-        ttk.Label(card, text="Library", style="CardTitle.TLabel").grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 10))
+        row = tk.Frame(card, bg=self.t.card)
+        row.grid(row=3, column=0, sticky="w", pady=(14, 0))
+        label(row, self.app, text="Playlist limit", font="body",
+              bg=self.t.card).pack(side="left")
+        Stepper(row, self.app, self.limit_var, 1, 999, 5,
+                bg=self.t.card).pack(side="left", padx=(12, 8))
+        label(row, self.app, text="tracks per playlist", font="caption",
+              fg="text2", bg=self.t.card).pack(side="left")
 
-        ttk.Label(card, text="Music folder", style="CardMuted.TLabel").grid(
-            row=1, column=0, columnspan=3, sticky="w")
-        entry = ttk.Entry(card, textvariable=self.music_dir_var)
-        entry.grid(row=2, column=0, sticky="ew", pady=(4, 0))
-        ttk.Button(card, text="Browse\u2026", style="Mini.TButton",
-                   command=self.browse_music_dir).grid(
-            row=2, column=1, sticky="e", padx=(8, 0), pady=(4, 0))
-        ttk.Button(card, text="Open folder", style="Mini.TButton",
-                   command=self.open_library).grid(
-            row=2, column=2, sticky="e", padx=(6, 0), pady=(4, 0))
+        label(card, self.app,
+              text="Restart BrainzPod after changing the music folder so the "
+                   "Library page picks it up.",
+              font="caption", fg="text2", bg=self.t.card).grid(
+            row=4, column=0, sticky="w", pady=(12, 0))
 
-        limit_row = ttk.Frame(card, style="Card.TFrame")
-        limit_row.grid(row=3, column=0, columnspan=3, sticky="w",
-                       pady=(12, 0))
-        ttk.Label(limit_row, text="Playlist limit",
-                  style="CardMuted.TLabel").pack(side="left")
-        ttk.Spinbox(limit_row, from_=1, to=999, increment=5, width=6,
-                    textvariable=self.limit_var).pack(side="left",
-                                                      padx=(10, 0))
+    def _toggle(self, parent, row, title, description, variable):
+        wrap = tk.Frame(parent, bg=self.t.card)
+        wrap.grid(row=row, column=0, sticky="ew", pady=(10, 0))
+        Switch(wrap, self.app, variable, bg=self.t.card).pack(side="left")
+        text = tk.Frame(wrap, bg=self.t.card)
+        text.pack(side="left", padx=(12, 0), fill="x", expand=True)
+        label(text, self.app, text=title, font="body",
+              bg=self.t.card).pack(anchor="w")
+        label(text, self.app, text=description, font="caption", fg="text2",
+              bg=self.t.card).pack(anchor="w")
 
-        ttk.Separator(card, orient="horizontal").grid(
-            row=4, column=0, columnspan=3, sticky="ew", pady=12)
-
-        self._toggle(card, 5, "Embed lyrics (embed_lyrics)", self.embed_var)
-        self._toggle(card, 6, "Verify downloads (verify_downloads)",
-                     self.verify_var)
-        self._toggle(card, 7, "Prefer explicit (prefer_explicit)",
+    def _build_behaviour_card(self, parent):
+        card = Card(parent, self.app)
+        card.pack(fill="x", pady=(14, 0))
+        label(card, self.app, text="Behaviour", font="section",
+              bg=self.t.card).grid(row=0, column=0, sticky="w")
+        self._toggle(card, 1, "Embed lyrics", "Add synced lyrics when available.",
+                     self.embed_var)
+        self._toggle(card, 2, "Verify downloads",
+                     "Fingerprint-check each track with Shazam.", self.verify_var)
+        self._toggle(card, 3, "Prefer explicit",
+                     "Choose the explicit release when both exist.",
                      self.explicit_var)
-        self._toggle(card, 8, "Import into iTunes (auto_import_itunes)",
+        self._toggle(card, 4, "Import into iTunes",
+                     "Add new downloads to iTunes automatically.",
                      self.itunes_var)
 
-        ttk.Label(
-            card,
-            text="Changes apply to the next command immediately. The Library "
-                 "tab loads the music folder at startup, so restart after "
-                 "changing it.",
-            style="CardMuted.TLabel", wraplength=420, justify="left",
-        ).grid(row=9, column=0, columnspan=3, sticky="w", pady=(12, 0))
-
-    def _toggle(self, parent, row, text, variable):
-        ttk.Checkbutton(parent, text=text, variable=variable,
-                        style="Card.TCheckbutton").grid(
-            row=row, column=0, columnspan=3, sticky="w", pady=(4, 0))
-
-    def _build_filters_card(self, parent):
-        card = ttk.Frame(parent, style="Card.TFrame", padding=14)
-        card.grid(row=0, column=1, sticky="nsew")
+    def _build_accounts_card(self, parent):
+        card = Card(parent, self.app)
+        card.pack(fill="x", pady=(14, 0))
         card.columnconfigure(0, weight=1)
-        card.rowconfigure(6, weight=1)
+        label(card, self.app, text="Accounts & filters", font="section",
+              bg=self.t.card).grid(row=0, column=0, sticky="w")
 
-        ttk.Label(card, text="Accounts & filters",
-                  style="CardTitle.TLabel").grid(row=0, column=0, sticky="w",
-                                                 pady=(0, 10))
-        ttk.Label(card, text="Last.fm user",
-                  style="CardMuted.TLabel").grid(row=1, column=0, sticky="w")
-        ttk.Entry(card, textvariable=self.lastfm_var).grid(
-            row=2, column=0, sticky="ew", pady=(4, 8))
-        ttk.Label(card, text="ListenBrainz user",
-                  style="CardMuted.TLabel").grid(row=3, column=0, sticky="w")
-        ttk.Entry(card, textvariable=self.listenbrainz_var).grid(
-            row=4, column=0, sticky="ew", pady=(4, 8))
+        label(card, self.app, text="Last.fm user", font="caption", fg="text2",
+              bg=self.t.card).grid(row=1, column=0, sticky="w", pady=(10, 4))
+        Field(card, self.app, self.lastfm_var, bg=self.t.card).grid(
+            row=2, column=0, sticky="ew")
 
-        ttk.Label(
-            card, text="Blocked words (bad_words)",
-            style="CardMuted.TLabel").grid(row=5, column=0, sticky="nw",
-                                           pady=(4, 0))
-        words_wrap = tk.Frame(card, bg=FIELD_BG, highlightthickness=1,
-                              highlightbackground=BORDER,
-                              highlightcolor=BORDER)
-        words_wrap.grid(row=6, column=0, sticky="nsew", pady=(4, 0))
-        card.rowconfigure(6, weight=1)
-        self.words_text = tk.Text(
-            words_wrap, height=7, width=20, wrap="word", bg=FIELD_BG,
-            fg=FG, insertbackground=FG, relief="flat", bd=0, padx=8, pady=6,
-            font=UI_FONT, selectbackground=SELECT_BG,
-            selectforeground="#ffffff",
-        )
-        words_vsb = ttk.Scrollbar(words_wrap, orient="vertical",
-                                  command=self.words_text.yview,
-                                  style="Vertical.TScrollbar")
-        self.words_text.configure(yscrollcommand=words_vsb.set)
-        words_vsb.pack(side="right", fill="y")
-        self.words_text.pack(side="left", fill="both", expand=True)
+        label(card, self.app, text="ListenBrainz user", font="caption",
+              fg="text2", bg=self.t.card).grid(row=3, column=0, sticky="w",
+                                                pady=(10, 4))
+        Field(card, self.app, self.listenbrainz_var, bg=self.t.card).grid(
+            row=4, column=0, sticky="ew")
 
-        ttk.Label(
-            card,
-            text="One per line or comma separated. Built-in filters always "
-                 "apply on top.",
-            style="CardMuted.TLabel", wraplength=320, justify="left",
-        ).grid(row=7, column=0, sticky="w", pady=(6, 0))
+        label(card, self.app, text="Blocked words", font="caption", fg="text2",
+              bg=self.t.card).grid(row=5, column=0, sticky="w", pady=(10, 4))
+        self.words_box = TextBox(card, self.app, height=6, bg=self.t.card)
+        self.words_box.grid(row=6, column=0, sticky="ew")
+        label(card, self.app,
+              text="One per line or comma separated. Built-in filters always apply.",
+              font="caption", fg="text2", bg=self.t.card).grid(
+            row=7, column=0, sticky="w", pady=(6, 0))
 
-    # -- config access ---------------------------------------------------
+    # -- config ----------------------------------------------------------
     def _read_config(self, report):
         try:
             with open(CONFIG_PATH, encoding="utf-8") as handle:
@@ -1393,10 +2108,9 @@ class SettingsTab(ttk.Frame):
             return {}
         except Exception as exc:
             if report:
-                self.app._fail("config.json could not be read", exc)
+                self.app.fail("config.json could not be read", exc)
             else:
-                self.status_var.set(
-                    "config.json could not be read; fix it before saving.")
+                self.status_var.set("config.json could not be read.")
             return None
         if not isinstance(data, dict):
             message = "config.json must contain a JSON object."
@@ -1424,24 +2138,18 @@ class SettingsTab(ttk.Frame):
         self.itunes_var.set(bool(data.get("auto_import_itunes", True)))
         self.lastfm_var.set(str(data.get("lastfm_user") or ""))
         self.listenbrainz_var.set(str(data.get("listenbrainz_user") or ""))
-
         words = data.get("bad_words") or []
         if isinstance(words, list):
             text = "\n".join(str(word) for word in words)
         else:
             text = str(words)
-        try:
-            self.words_text.delete("1.0", "end")
-            self.words_text.insert("1.0", text)
-        except tk.TclError:
-            pass
+        self.words_box.set(text)
         self.status_var.set("Loaded current settings.")
 
     def save(self):
         data = self._read_config(report=True)
         if data is None:
             return
-
         music_dir = self.music_dir_var.get().strip()
         if not music_dir:
             messagebox.showwarning("Music folder",
@@ -1451,17 +2159,10 @@ class SettingsTab(ttk.Frame):
         limit_text = self.limit_var.get().strip()
         if not limit_text.isdigit() or int(limit_text) < 1:
             messagebox.showwarning("Playlist limit",
-                                   "Playlist limit must be a whole number "
-                                   "of at least 1.",
+                                   "Playlist limit must be at least 1.",
                                    parent=self.winfo_toplevel())
             return
         limit = int(limit_text)
-
-        try:
-            words = self.words_text.get("1.0", "end")
-        except tk.TclError:
-            words = ""
-
         data["music_dir"] = music_dir
         data["playlist_limit"] = limit
         data["embed_lyrics"] = bool(self.embed_var.get())
@@ -1470,21 +2171,21 @@ class SettingsTab(ttk.Frame):
         data["auto_import_itunes"] = bool(self.itunes_var.get())
         data["lastfm_user"] = self.lastfm_var.get().strip()
         data["listenbrainz_user"] = self.listenbrainz_var.get().strip()
-        data["bad_words"] = _parse_bad_words(words)
-
+        data["bad_words"] = _parse_bad_words(self.words_box.get())
         try:
             _write_config_atomic(data)
         except Exception as exc:
-            self.app._fail("Could not save config.json", exc)
+            self.app.fail("Could not save config.json", exc)
             return
-
         self.app.log("Settings saved to config.json.", "ok")
         self.app.log("Secrets and unrecognised keys were left untouched.",
                      "muted")
-        self.status_var.set("Saved config.json.")
-        self.app.playlists_tab.set_limit(limit)
+        self.status_var.set("Saved.")
+        self.app.playlists_page.set_limit(limit)
+        self.app.playlists_page.embed_var.set(bool(self.embed_var.get()))
+        self.app.download_page.embed_var.set(bool(self.embed_var.get()))
 
-    # -- folder actions --------------------------------------------------
+    # -- folders ---------------------------------------------------------
     def _resolved_music_dir(self):
         data = self._read_config(report=False) or {}
         path = Path(str(data.get("music_dir") or "./Music"))
@@ -1500,7 +2201,7 @@ class SettingsTab(ttk.Frame):
                 parent=self.winfo_toplevel(), title="Choose music folder",
                 initialdir=str(start), mustexist=True)
         except Exception as exc:
-            self.app._fail("Could not open the folder picker", exc)
+            self.app.fail("Could not open the folder picker", exc)
             return
         if chosen:
             self.music_dir_var.set(chosen)
@@ -1508,74 +2209,223 @@ class SettingsTab(ttk.Frame):
     def open_library(self):
         path = self._resolved_music_dir()
         if not path.is_dir():
-            messagebox.showwarning(
-                "Folder not found",
-                f"{path}\n\nThe music folder does not exist yet.",
-                parent=self.winfo_toplevel())
+            messagebox.showwarning("Folder not found",
+                                   f"{path}\n\nThe folder does not exist yet.",
+                                   parent=self.winfo_toplevel())
             return
         startfile = getattr(os, "startfile", None)
         if startfile is None:
-            messagebox.showinfo("Not available",
-                                "Opening folders is Windows-only.",
+            messagebox.showinfo("Not available", "Opening folders is Windows-only.",
                                 parent=self.winfo_toplevel())
             return
         try:
             startfile(str(path))
         except Exception as exc:
-            self.app._fail("Could not open the music folder", exc)
+            self.app.fail("Could not open the folder", exc)
 
 
-# ---------------------------------------------------------------------------
-# Log tab
-# ---------------------------------------------------------------------------
-class LogTab(ttk.Frame):
+class LogPage(Page):
     def __init__(self, master, app):
-        super().__init__(master, padding=(16, 14))
-        self.app = app
+        super().__init__(master, app, "Activity",
+                         "Live output from sync.py and library actions.")
+        self._tag_names = {}
         self._build()
 
     def _build(self):
-        head = ttk.Frame(self)
-        head.pack(fill="x")
-        ttk.Label(head, text="Activity log", style="H1.TLabel").pack(
+        toolbar = tk.Frame(self.body, bg=self.t.bg)
+        toolbar.pack(fill="x", pady=(0, 10))
+        self.app.cancel_button = PillButton(toolbar, self.app, "Cancel",
+                                            self.app.cancel_command,
+                                            "danger_outline", bg=self.t.bg)
+        self.app.cancel_button.pack(side="left")
+        self.app.cancel_button.set_enabled(False)
+        PillButton(toolbar, self.app, "Clear", self.app.clear_log,
+                   "secondary", bg=self.t.bg).pack(side="left", padx=(8, 0))
+        self.app.follow_var = tk.BooleanVar(value=True)
+        follow = tk.Frame(toolbar, bg=self.t.bg)
+        follow.pack(side="right")
+        label(follow, self.app, text="Follow output", font="caption",
+              fg="text2", bg=self.t.bg).pack(side="left", padx=(0, 8))
+        Switch(follow, self.app, self.app.follow_var, bg=self.t.bg).pack(
             side="left")
-        self.app.cancel_button = ttk.Button(
-            head, text="Cancel", command=self.app.cancel_command,
-            state="disabled")
-        self.app.cancel_button.pack(side="right")
-        ttk.Button(head, text="Clear", style="Mini.TButton",
-                   command=self.app.clear_log).pack(side="right",
-                                                    padx=(0, 6))
 
-        ttk.Label(
-            self,
-            text="Commands and library actions write here. Only one command "
-                 "runs at a time.",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(2, 10))
-
-        wrap = tk.Frame(self, bg=LOG_BG, highlightthickness=1,
-                        highlightbackground=BORDER, highlightcolor=BORDER)
+        wrap = tk.Frame(self.body, bg=self.t.log_bg, highlightthickness=1,
+                        highlightbackground=self.t.border)
         wrap.pack(fill="both", expand=True)
         self.app.log_text = tk.Text(
-            wrap, wrap="word", bg=LOG_BG, fg=FG, insertbackground=FG,
-            relief="flat", bd=0, padx=10, pady=8, font=MONO_FONT,
-            state="disabled", cursor="arrow", selectbackground=SELECT_BG,
-            selectforeground="#ffffff",
+            wrap, wrap="word", bg=self.t.log_bg, fg=self.t.log_text,
+            insertbackground=self.t.log_text, relief="flat", bd=0,
+            padx=14, pady=12, font=self.app.fonts["mono"], state="disabled",
+            cursor="arrow", selectbackground="#264F78", selectforeground="#FFFFFF",
         )
-        vsb = ttk.Scrollbar(wrap, orient="vertical",
-                            command=self.app.log_text.yview,
-                            style="Vertical.TScrollbar")
-        self.app.log_text.configure(yscrollcommand=vsb.set)
-        vsb.pack(side="right", fill="y")
+        scrollbar = ttk.Scrollbar(wrap, orient="vertical",
+                                  command=self.app.log_text.yview,
+                                  style="Console.Vertical.TScrollbar")
+        self.app.log_text.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
         self.app.log_text.pack(side="left", fill="both", expand=True)
 
-        self.app.log_text.tag_configure("head", foreground=ACCENT,
-                                        font=("Consolas", 9, "bold"))
-        self.app.log_text.tag_configure("ok", foreground=OK_COLOR)
-        self.app.log_text.tag_configure("warn", foreground=WARN_COLOR)
-        self.app.log_text.tag_configure("err", foreground=ERR_COLOR)
-        self.app.log_text.tag_configure("muted", foreground=MUTED)
+        tags = {
+            "body": (self.t.log_text, None),
+            "head": ("#64A8FF", "mono_bold"),
+            "ok": ("#32D74B", None),
+            "warn": ("#FFD60A", None),
+            "err": ("#FF6961", None),
+            "muted": ("#8E8E93", None),
+            "accent": ("#8BE9FD", None),
+        }
+        for name, (colour, font) in tags.items():
+            kwargs = {"foreground": colour}
+            if font:
+                kwargs["font"] = self.app.fonts[font]
+            self.app.log_text.tag_configure(name, **kwargs)
+
+
+class Card(tk.Frame):
+    def __init__(self, master, app, padx=18, pady=16, bg=None):
+        colour = bg if bg is not None else app.t.card
+        super().__init__(master, bg=colour, highlightthickness=1,
+                         highlightbackground=app.t.border,
+                         highlightcolor=app.t.border, bd=0, padx=padx, pady=pady)
+
+
+# ---------------------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------------------
+class NavItem(tk.Canvas):
+    WIDTH = 236 - 24
+    HEIGHT = 36
+
+    def __init__(self, master, app, key, icon, title):
+        super().__init__(master, width=self.WIDTH, height=self.HEIGHT,
+                         bg=app.t.sidebar, highlightthickness=0, bd=0,
+                         takefocus=1, cursor="hand2")
+        self.app = app
+        self.t = app.t
+        self.key = key
+        self.icon = icon
+        self.title = title
+        self.selected = False
+        self._hover = False
+        self._focus = False
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", lambda _e: app.show_page(key))
+        self.bind("<Return>", lambda _e: app.show_page(key))
+        self.bind("<space>", lambda _e: app.show_page(key))
+        self.bind("<FocusIn>", self._on_focus)
+        self.bind("<FocusOut>", self._on_focus)
+        self._draw()
+
+    def _on_enter(self, _event):
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _event):
+        self._hover = False
+        self._draw()
+
+    def _on_focus(self, _event):
+        self._focus = self.focus_get() is self
+        self._draw()
+
+    def set_selected(self, selected):
+        self.selected = bool(selected)
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        fill = self.t.sidebar
+        if self.selected:
+            fill = self.t.accent_soft
+        elif self._hover:
+            fill = self.t.card_alt
+        rounded_rect(self, 2, 3, self.WIDTH - 2, self.HEIGHT - 3, 8,
+                     fill=fill, outline=fill)
+        colour = self.t.accent_text if self.selected else self.t.text
+        self.create_text(16, self.HEIGHT / 2, text=self.icon,
+                         font=self.app.fonts["icon"], fill=colour, anchor="w")
+        self.create_text(40, self.HEIGHT / 2, text=self.title,
+                         font=self.app.fonts["nav"], fill=colour, anchor="w")
+        if self._focus:
+            rounded_rect(self, 2.5, 2.5, self.WIDTH - 2.5, self.HEIGHT - 2.5,
+                         8, fill="", outline=self.t.accent, width=1)
+
+
+class Sidebar(tk.Frame):
+    WIDTH = 236
+    NAV = [
+        ("download", "\uE896", "Download"),
+        ("playlists", "\uE8FD", "Playlists"),
+        ("library", "\uE8F1", "Library"),
+        ("tools", "\uE90F", "Tools"),
+        ("settings", "\uE713", "Settings"),
+        ("log", "\uE756", "Activity"),
+    ]
+
+    def __init__(self, master, app):
+        super().__init__(master, bg=app.t.sidebar, width=self.WIDTH)
+        self.pack_propagate(False)
+        self.app = app
+        self.t = app.t
+        self.items = {}
+
+        head = tk.Frame(self, bg=self.t.sidebar)
+        head.pack(fill="x", padx=16, pady=(24, 20))
+        logo = tk.Canvas(head, width=32, height=32, bg=self.t.sidebar,
+                         highlightthickness=0, bd=0)
+        rounded_rect(logo, 1, 1, 31, 31, 9, fill=self.t.accent,
+                     outline=self.t.accent)
+        logo.create_text(16, 16, text="♪", fill="#FFFFFF",
+                         font=self.app.fonts["logo"])
+        logo.pack(side="left")
+        titles = tk.Frame(head, bg=self.t.sidebar)
+        titles.pack(side="left", padx=(10, 0))
+        label(titles, app, text=APP_NAME, font="title",
+              bg=self.t.sidebar).pack(anchor="w")
+        label(titles, app, text=APP_TAGLINE, font="caption", fg="text2",
+              bg=self.t.sidebar).pack(anchor="w")
+
+        nav = tk.Frame(self, bg=self.t.sidebar)
+        nav.pack(fill="x", padx=12)
+        pua = bool(app.fonts.get("icon_pua"))
+        for key, icon, title in self.NAV:
+            if not pua:
+                icon = FALLBACK_ICONS.get(key, "•")
+            item = NavItem(nav, app, key, icon, title)
+            item.pack(fill="x", pady=1)
+            self.items[key] = item
+
+        tk.Frame(self, bg=self.t.sidebar).pack(fill="both", expand=True)
+
+        tk.Frame(self, bg=self.t.sep, height=1).pack(fill="x", padx=16,
+                                                     pady=(0, 14))
+        status = tk.Frame(self, bg=self.t.sidebar)
+        status.pack(fill="x", padx=18, pady=(0, 18))
+        self.dot = tk.Canvas(status, width=10, height=10, bg=self.t.sidebar,
+                             highlightthickness=0, bd=0)
+        self._dot_item = self.dot.create_oval(1, 1, 9, 9, fill=self.t.text3,
+                                              outline=self.t.text3)
+        self.dot.pack(side="left", pady=(2, 0))
+        self.status_var = tk.StringVar(value="Ready")
+        label(status, app, textvariable=self.status_var, font="caption",
+              fg="text2", bg=self.t.sidebar).pack(side="left", padx=(8, 0))
+        label(self, app, text=f"Version {APP_VERSION}", font="caption",
+              fg="text3", bg=self.t.sidebar).pack(anchor="w", padx=18,
+                                                  pady=(0, 18))
+
+    def set_active(self, key):
+        for item_key, item in self.items.items():
+            item.set_selected(item_key == key)
+
+    def set_status(self, text):
+        self.status_var.set(text)
+
+    def set_dot(self, colour):
+        try:
+            self.dot.itemconfigure(self._dot_item, fill=colour, outline=colour)
+        except tk.TclError:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -1584,10 +2434,20 @@ class LogTab(ttk.Frame):
 class BrainzPodApp(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("BrainzPod")
-        self.minsize(980, 640)
+        self.title(APP_NAME)
+        icon = PROJECT_DIR / "assets" / "brainzpod.ico"
+        if icon.is_file():
+            try:
+                self.iconbitmap(default=str(icon))
+            except tk.TclError:
+                pass
+        self.minsize(1040, 680)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.report_callback_exception = self._on_tk_error
+
+        self.t = DARK if detect_dark_mode() else LIGHT
+        self.fonts = build_fonts(self)
+        self.configure(bg=self.t.bg)
 
         self.busy = False
         self._closing = False
@@ -1595,59 +2455,128 @@ class BrainzPodApp(tk.Tk):
         self._proc_queue = None
         self._proc_blank = False
         self._task_queue = None
-        self._log_line_count = 0
-        self.run_buttons = []
-        self.status_var = tk.StringVar(value="Ready")
+        self._log_lines = 0
+        self._tag_cache = {}
+        self._dot_job = None
+        self._dot_phase = 0
+        self._kill_job = None
+        self.run_controls = []
+        self.pages = {}
+        self.active = None
 
-        apply_theme(self)
-        self._center(1040, 720)
+        self._style_ttk()
+        self._center(1180, 780)
         self._build()
+        self._bind_keys()
 
-        self.run_buttons = []
-        for tab in (self.download_tab, self.playlists_tab, self.library,
-                    self.tools_tab, self.settings_tab):
-            self.run_buttons.extend(getattr(tab, "run_buttons", []))
-        self.cancel_button.configure(state="disabled")
+        for page in self.pages.values():
+            self.run_controls.extend(getattr(page, "run_controls", []))
+        self.cancel_button.set_enabled(False)
 
-        self.after(120, self.library.refresh)
         self.log("BrainzPod ready.", "muted")
+        self.show_page("download")
+        self.after(80, self._apply_titlebar)
+
+    def _apply_titlebar(self):
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+            if not hwnd:
+                hwnd = self.winfo_id()
+            dark = ctypes.c_int(1 if self.t.name == "dark" else 0)
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+            for attribute, colour in ((35, self.t.bg), (36, self.t.text)):
+                value = ctypes.c_int(_colorref(colour))
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attribute, ctypes.byref(value), ctypes.sizeof(value))
+        except Exception:
+            pass
 
     # -- construction ----------------------------------------------------
+    def _style_ttk(self):
+        style = ttk.Style(self)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        for name, trough in (("Apple.Vertical.TScrollbar", self.t.bg),
+                             ("Card.Vertical.TScrollbar", self.t.card),
+                             ("Console.Vertical.TScrollbar", self.t.log_bg)):
+            style.configure(
+                name, background=self.t.text3, troughcolor=trough,
+                bordercolor=trough, arrowcolor=trough, width=10,
+                arrowsize=8, relief="flat")
+            style.map(name, background=[("active", self.t.text2)])
+
     def _center(self, width, height):
         try:
             self.update_idletasks()
             screen_w = self.winfo_screenwidth()
             screen_h = self.winfo_screenheight()
+            width = min(width, max(screen_w - 80, 720))
+            height = min(height, max(screen_h - 100, 560))
+            self.minsize(min(1040, width), min(680, height))
             x = max((screen_w - width) // 2, 0)
-            y = max((screen_h - height) // 2 - 20, 0)
+            y = max((screen_h - height) // 2 - 24, 0)
             self.geometry(f"{width}x{height}+{x}+{y}")
         except tk.TclError:
             pass
 
     def _build(self):
-        self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill="both", expand=True, padx=10, pady=(10, 4))
+        shell = tk.Frame(self, bg=self.t.bg)
+        shell.pack(fill="both", expand=True)
 
-        self.download_tab = DownloadTab(self.notebook, self)
-        self.playlists_tab = PlaylistsTab(self.notebook, self)
-        self.library = LibraryManagerFrame(self.notebook, self)
-        self.tools_tab = ToolsTab(self.notebook, self)
-        self.settings_tab = SettingsTab(self.notebook, self)
-        self.log_tab = LogTab(self.notebook, self)
+        self.sidebar = Sidebar(shell, self)
+        self.sidebar.pack(side="left", fill="y")
+        tk.Frame(shell, bg=self.t.sep, width=1).pack(side="left", fill="y")
 
-        self.notebook.add(self.download_tab, text="  Download  ")
-        self.notebook.add(self.playlists_tab, text="  Playlists  ")
-        self.notebook.add(self.library, text="  Library  ")
-        self.notebook.add(self.tools_tab, text="  Tools  ")
-        self.notebook.add(self.settings_tab, text="  Settings  ")
-        self.notebook.add(self.log_tab, text="  Log  ")
+        content = tk.Frame(shell, bg=self.t.bg)
+        content.pack(side="left", fill="both", expand=True)
+        content.rowconfigure(0, weight=1)
+        content.columnconfigure(0, weight=1)
 
-        status = ttk.Frame(self, padding=(14, 4, 14, 8))
-        status.pack(side="bottom", fill="x")
-        ttk.Label(status, textvariable=self.status_var,
-                  style="Muted.TLabel").pack(side="left")
-        ttk.Label(status, text=f"{PROJECT_DIR}", style="Muted.TLabel").pack(
-            side="right")
+        self.download_page = DownloadPage(content, self)
+        self.playlists_page = PlaylistsPage(content, self)
+        self.library_page = LibraryPage(content, self)
+        self.tools_page = ToolsPage(content, self)
+        self.settings_page = SettingsPage(content, self)
+        self.log_page = LogPage(content, self)
+
+        for key, page in (
+            ("download", self.download_page),
+            ("playlists", self.playlists_page),
+            ("library", self.library_page),
+            ("tools", self.tools_page),
+            ("settings", self.settings_page),
+            ("log", self.log_page),
+        ):
+            page.grid(row=0, column=0, sticky="nsew")
+            self.pages[key] = page
+        self.library = self.library_page
+        self.cancel_button = self.log_page.app.cancel_button
+
+    def _bind_keys(self):
+        for index, key in enumerate(("download", "playlists", "library",
+                                     "tools", "settings", "log"), start=1):
+            self.bind(f"<Control-Key-{index}>",
+                      lambda _e, k=key: self.show_page(k))
+        self.bind("<Control-Key-l>", lambda _e: self.show_page("log"))
+        self.bind("<Control-Key-r>", lambda _e: self.library_page.refresh(True))
+        self.bind("<Control-Key-q>", lambda _e: self._on_close())
+
+    def show_page(self, key):
+        page = self.pages.get(key)
+        if page is None:
+            return
+        page.tkraise()
+        self.active = key
+        self.sidebar.set_active(key)
+        try:
+            page.on_show()
+        except Exception as exc:
+            self.fail("Page error", exc)
 
     # -- logging ---------------------------------------------------------
     def log(self, text="", tag=None):
@@ -1656,39 +2585,90 @@ class BrainzPodApp(tk.Tk):
         try:
             at_bottom = self.log_text.yview()[1] > 0.995
             self.log_text.configure(state="normal")
-            if self._log_line_count > LOG_MAX_LINES:
-                self.log_text.delete("1.0", f"{LOG_TRIM_LINES}.0")
-                self._log_line_count = max(
-                    self._log_line_count - LOG_TRIM_LINES + 1, 0)
+            self._trim_log()
             if text:
-                self.log_text.insert("end", text + "\n", tag or ())
-                self._log_line_count += text.count("\n") + 1
+                self.log_text.insert("end", text + "\n", tag or "body")
+                self._log_lines += text.count("\n") + 1
             else:
-                self.log_text.insert("end", "\n", tag or ())
-                self._log_line_count += 1
+                self.log_text.insert("end", "\n", "body")
+                self._log_lines += 1
             self.log_text.configure(state="disabled")
-            if at_bottom:
+            if at_bottom and self.follow_var.get():
                 self.log_text.yview_moveto(1.0)
         except tk.TclError:
             pass
+
+    def log_ansi(self, raw):
+        if not hasattr(self, "log_text"):
+            return
+        text = raw.rstrip("\r\n").rstrip()
+        try:
+            at_bottom = self.log_text.yview()[1] > 0.995
+            self.log_text.configure(state="normal")
+            self._trim_log()
+            if "\x1b[" in text:
+                for segment, state in parse_ansi(text):
+                    if not segment:
+                        continue
+                    self.log_text.insert("end", segment, self._tag_for(state))
+            else:
+                tag = heuristic_tag(text) or "body"
+                self.log_text.insert("end", text, tag)
+            self.log_text.insert("end", "\n", "body")
+            self._log_lines += 1 + text.count("\n")
+            self.log_text.configure(state="disabled")
+            if at_bottom and self.follow_var.get():
+                self.log_text.yview_moveto(1.0)
+        except tk.TclError:
+            pass
+
+    def _trim_log(self):
+        if self._log_lines > LOG_MAX_LINES:
+            self.log_text.delete("1.0", f"{LOG_TRIM_LINES}.0")
+            self._log_lines = max(self._log_lines - LOG_TRIM_LINES, 0)
+
+    def _tag_for(self, state):
+        fg = state["fg"]
+        if fg is None and state["dim"]:
+            fg = "#8E8E93"
+        bg = state["bg"]
+        bold = bool(state["bold"])
+        italic = bool(state["italic"])
+        underline = bool(state["underline"])
+        key = (fg, bg, bold, italic, underline)
+        name = self._tag_cache.get(key)
+        if name:
+            return name
+        name = f"ansi{len(self._tag_cache)}"
+        kwargs = {"foreground": fg or self.t.log_text}
+        if bg:
+            kwargs["background"] = bg
+        if bold and italic:
+            kwargs["font"] = self.fonts["mono_bold_italic"]
+        elif bold:
+            kwargs["font"] = self.fonts["mono_bold"]
+        elif italic:
+            kwargs["font"] = self.fonts["mono_italic"]
+        if underline:
+            kwargs["underline"] = True
+        self.log_text.tag_configure(name, **kwargs)
+        self._tag_cache[key] = name
+        return name
 
     def clear_log(self):
         try:
             self.log_text.configure(state="normal")
             self.log_text.delete("1.0", "end")
             self.log_text.configure(state="disabled")
-            self._log_line_count = 0
+            self._log_lines = 0
         except (AttributeError, tk.TclError):
             pass
 
     def show_log(self):
-        try:
-            self.notebook.select(self.log_tab)
-        except tk.TclError:
-            pass
+        self.show_page("log")
 
     # -- errors ----------------------------------------------------------
-    def _fail(self, title, exc):
+    def fail(self, title, exc):
         if isinstance(exc, str):
             message = exc
         else:
@@ -1708,41 +2688,86 @@ class BrainzPodApp(tk.Tk):
         except tk.TclError:
             pass
 
+    _fail = fail
+
     def _on_tk_error(self, _exc_type, exc, _tb):
-        self._fail("Unexpected error", exc)
+        self.fail("Unexpected error", exc)
 
     # -- busy state ------------------------------------------------------
     def _set_busy(self, busy, label=""):
         self.busy = busy
-        state = "disabled" if busy else "normal"
-        for button in self.run_buttons:
+        for control in self.run_controls:
             try:
-                button.configure(state=state)
+                control.set_enabled(not busy)
+            except AttributeError:
+                try:
+                    control.configure(state="normal" if busy is False else "disabled")
+                except tk.TclError:
+                    pass
             except tk.TclError:
                 pass
         if hasattr(self, "cancel_button"):
-            cancel_state = "normal" if (busy and self._proc is not None) \
-                else "disabled"
-            try:
-                self.cancel_button.configure(state=cancel_state)
-            except tk.TclError:
-                pass
-        self.status_var.set(label if busy else "Ready")
+            self.cancel_button.set_enabled(bool(busy and self._proc is not None))
+        self.sidebar.set_status(label if busy else "Ready")
+        if busy:
+            if self._dot_job is None:
+                self._animate_dot()
+        else:
+            if self._dot_job is not None:
+                try:
+                    self.after_cancel(self._dot_job)
+                except tk.TclError:
+                    pass
+                self._dot_job = None
+            self.sidebar.set_dot(self.t.text3)
+        if hasattr(self, "playlists_page"):
+            self.playlists_page._update_station_action()
+            self.playlists_page._update_url_action()
+
+    def _animate_dot(self):
+        if not self.busy or self._closing:
+            self._dot_job = None
+            return
+        self._dot_phase = (self._dot_phase + 1) % 16
+        ratio = abs(8 - (self._dot_phase % 16)) / 8
+        colour = self._blend(self.t.accent, self.t.text3, ratio)
+        self.sidebar.set_dot(colour)
+        try:
+            self._dot_job = self.after(110, self._animate_dot)
+        except tk.TclError:
+            self._dot_job = None
+
+    @staticmethod
+    def _blend(colour_a, colour_b, ratio):
+        a = [int(colour_a[i:i + 2], 16) for i in (1, 3, 5)]
+        b = [int(colour_b[i:i + 2], 16) for i in (1, 3, 5)]
+        mixed = [round(x + (y - x) * ratio) for x, y in zip(a, b)]
+        return "#" + "".join(f"{value:02X}" for value in mixed)
 
     # -- subprocess runner ----------------------------------------------
     def run_command(self, args, label):
         if self.busy or self._closing:
             return
         if not SYNC_SCRIPT.is_file():
-            self._fail("sync.py not found", f"Missing {SYNC_SCRIPT}")
+            self.fail("sync.py not found", f"Missing {SYNC_SCRIPT}")
             return
 
-        argv = [sys.executable, str(SYNC_SCRIPT)] + [str(a) for a in args]
+        argv = [sys.executable, "-u", str(SYNC_SCRIPT)] + [str(a) for a in args]
         display = " ".join(_display_arg(arg) for arg in args)
         self.log()
-        self.log(f"{time.strftime('%H:%M:%S')} $ sync.py {display}", "head")
+        self.log(f"{time.strftime('%H:%M:%S')}  sync.py {display}", "head")
         self.log(label, "muted")
 
+        env = os.environ.copy()
+        env.pop("NO_COLOR", None)
+        env.update({
+            "FORCE_COLOR": "1",
+            "BRAINZPOD_GUI": "1",
+            "TERM": "xterm-256color",
+            "COLUMNS": "100",
+            "PYTHONUNBUFFERED": "1",
+            "PYTHONIOENCODING": "utf-8",
+        })
         kwargs = dict(
             cwd=str(PROJECT_DIR),
             stdin=subprocess.DEVNULL,
@@ -1752,15 +2777,15 @@ class BrainzPodApp(tk.Tk):
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=env,
         )
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         if creationflags:
             kwargs["creationflags"] = creationflags
-
         try:
             proc = subprocess.Popen(argv, **kwargs)
         except Exception as exc:
-            self._fail("Could not start sync.py", exc)
+            self.fail("Could not start sync.py", exc)
             return
 
         self._proc = proc
@@ -1798,14 +2823,14 @@ class BrainzPodApp(tk.Tk):
             except queue.Empty:
                 break
             if kind == "line":
-                text = ANSI_RE.sub("", str(payload)).replace("\r", "").rstrip()
-                if not text:
+                text = str(payload).replace("\r", "")
+                if not text.strip():
                     if self._proc_blank:
                         continue
                     self._proc_blank = True
                 else:
                     self._proc_blank = False
-                self.log(text)
+                self.log_ansi(text)
             else:
                 code = payload
                 finished = True
@@ -1821,13 +2846,13 @@ class BrainzPodApp(tk.Tk):
         self._proc_queue = None
         self._set_busy(False)
         if code == 0:
-            self.log(f"{time.strftime('%H:%M:%S')} Finished (exit code 0).",
+            self.log(f"{time.strftime('%H:%M:%S')}  Finished (exit code 0).",
                      "ok")
         else:
-            self.log(f"{time.strftime('%H:%M:%S')} Finished with exit code "
+            self.log(f"{time.strftime('%H:%M:%S')}  Finished with exit code "
                      f"{code}.", "err")
         try:
-            self.library.refresh(announce=False)
+            self.library_page.refresh(announce=False)
         except Exception as exc:
             self.log(f"Library refresh failed: {exc}", "warn")
 
@@ -1835,11 +2860,23 @@ class BrainzPodApp(tk.Tk):
         proc = self._proc
         if proc is None:
             return
-        self.log("Cancelling command\u2026", "warn")
+        self.log("Cancelling command…", "warn")
         try:
             proc.terminate()
         except Exception as exc:
             self.log(f"Could not cancel: {exc}", "err")
+            return
+        self._kill_job = self.after(2500, self._force_kill)
+
+    def _force_kill(self):
+        self._kill_job = None
+        proc = self._proc
+        if proc is None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
 
     # -- background task runner (library work) ---------------------------
     def run_task(self, label, func, on_done):
@@ -1858,7 +2895,6 @@ class BrainzPodApp(tk.Tk):
         try:
             self.after(100, lambda: self._poll_task(on_done))
         except tk.TclError:
-            self.busy = False
             self._set_busy(False)
             return False
         return True
@@ -1881,8 +2917,8 @@ class BrainzPodApp(tk.Tk):
         try:
             on_done(status, payload)
         except Exception as exc:
-            self._fail("The operation finished, but the result could not be "
-                       "shown", exc)
+            self.fail("The operation finished, but the result could not be shown",
+                      exc)
 
     # -- close -----------------------------------------------------------
     def _on_close(self):
@@ -1905,12 +2941,17 @@ class BrainzPodApp(tk.Tk):
             try:
                 messagebox.showinfo(
                     "Busy",
-                    "A library operation is still running. Wait for it to "
-                    "finish before closing.", parent=self)
+                    "A library operation is still running. Wait for it to finish.",
+                    parent=self)
             except tk.TclError:
                 pass
             return
         self._closing = True
+        if self._dot_job is not None:
+            try:
+                self.after_cancel(self._dot_job)
+            except tk.TclError:
+                pass
         try:
             self.destroy()
         except tk.TclError:
@@ -1921,6 +2962,14 @@ class BrainzPodApp(tk.Tk):
 # Entry point
 # ---------------------------------------------------------------------------
 def run_app():
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
     app = BrainzPodApp()
     app.mainloop()
 

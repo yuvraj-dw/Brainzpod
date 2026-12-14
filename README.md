@@ -36,7 +36,7 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 - **Dual-Provider Downloading** — Fetches original 320kbps audio streams from JioSaavn first for maximum quality, seamlessly falling back to `yt-dlp` (`.mp3`) if the track isn't available.
 - **Strict Multi-Factor Verification** — Searches JioSaavn by Artist + Title and verifies candidates against official iTunes track lengths, artist names (with diacritic/accent normalization), and title matching. Completely eliminates wrong-song downloads.
 - **Explicit-First Selection** — When JioSaavn has both clean and explicit releases, the explicit version is chosen. If only a clean release exists, that is still used.
-- **Unified GUI & Library Manager** — One Tkinter window for downloads, playlist stations, library pruning, settings, and logs. The library manager keeps chosen albums/playlists, archives everything else, and can restore the last prune.
+- **Unified GUI & Library Manager** — One Tkinter window for downloads, playlist stations, playlist links, library pruning, settings, and a colourised console. The library manager keeps chosen albums/playlists, permanently deletes the rest, and cleans iTunes.
 - **Interactive Playlist Generator Menu** — Select from Last.fm Recommendations, Weekly Charts, Mix (Weekly Jams), Neighbours (taste-match), Library Rotation, or ListenBrainz custom playlists.
 - **Dynamic Track Limits** — Adjust playlist track counts on the fly (e.g. typing `limit 50` in the menu), via CLI (`--limit 50`), or persistently in `config.json`.
 - **Download Single Songs & Full Albums** — Search and download by name or paste an album URL.
@@ -67,18 +67,17 @@ Music/
 ├── Playlists/
 │   ├── Mix.json
 │   └── Weekly.json
-├── Manifest/
-│   └── library.json
-└── _Archive_.../            # prune backups (library, playlists, report)
+└── Manifest/
+    └── library.json
 ```
 
 Project files:
 
 ```
-brainzpod_gui.py     unified GUI (Download, Playlists, Library, Tools, Settings, Log)
+brainzpod_gui.py     unified GUI (Download, Playlists, Library, Tools, Settings, Activity)
 BrainzPod.bat        Windows launcher
 sync.py              CLI engine (downloads, playlists, lyrics, iTunes import)
-library_manager.py   archive-based prune/restore engine + CLI
+library_manager.py   permanent prune engine + CLI
 config.json          local settings (gitignored)
 ```
 
@@ -207,16 +206,18 @@ python brainzpod_gui.py
 
 or double-click `BrainzPod.bat`.
 
-| Tab | What it does |
+| Page | What it does |
 |---|---|
-| **Download** | Single song or album; optional `--no-lyrics` |
-| **Playlists** | Weekly, Mix, Neighbours, Recommendations, Library rotation, Obsessions, Artist radio, `--refresh-all-lyrics` |
-| **Library** | Keep albums/playlists, preview, archive-prune, restore, iTunes cleanup |
+| **Download** | Single song or album; optional lyrics embedding |
+| **Playlists** | Multi-select Last.fm stations, import several playlist links (YouTube, Spotify, Apple Music, JioSaavn, Last.fm), artist radio, lyrics refresh |
+| **Library** | Keep albums/playlists, preview, permanently delete the rest, iTunes cleanup |
 | **Tools** | Import to iTunes, migrate library, migrate dry-run, watch folder |
 | **Settings** | Safe config fields (no secrets shown); restart required after changing `music_dir` |
-| **Log** | Live output from the running command, with Cancel |
+| **Activity** | Live colourised output from the running command, with Cancel |
 
-Commands run as background `sync.py` subprocesses; only one runs at a time. The Library tab embeds the archive-based manager, so pruning and restoring never require the CLI.
+Commands run as background `sync.py` subprocesses; only one runs at a time. The sidebar follows the system light/dark appearance, and every action is also available from the CLI.
+
+Playlist stations and links are multi-select: tick several stations and one command syncs them all; paste several links and each becomes its own playlist.
 
 ---
 
@@ -258,7 +259,7 @@ Select playlist(s) (e.g. 1, 3 | 'all' | 'limit 50' | 'q' to quit):
 - Type `all` to generate all user Last.fm playlists.
 - Type `limit <N>` (e.g. `limit 50`) right in the menu to update the track count on the fly.
 - You can also set track limit via CLI (`--limit 50`) or permanently in `config.json` (`"playlist_limit": 50`).
-- Unattended CLI flags are also supported: `--recommendations`, `--mix`, `--neighbours`, `--library`, `--obsessions`, `--weekly`, `--artist "The Marías"`, `--no-lyrics`.
+- Unattended CLI flags are also supported: `--recommendations`, `--mix`, `--neighbours`, `--library`, `--obsessions`, `--weekly`, `--artist "The Marías"`, `--no-lyrics`. Flags combine: `py sync.py --mix --neighbours --limit 30` syncs both stations in one run.
 
 Playlists are rebuilt as manifests on every sync; files are reused from `Library/`, so a track shared by several playlists is downloaded and imported once.
 
@@ -297,29 +298,29 @@ The album is looked up on Spotify first (full tracklist), falling back to the iT
 
 ### Library Manager
 
-The **Library** tab is the easiest way. It lists albums with checkboxes, playlists with multi-select, a live preview, and Prune/Restore buttons. Everything is **archived**, never permanently deleted; the archive keeps a copy of the pruned tracks, the old `library.json`, all playlists, and a `prune_report.json`.
+The **Library** page is the easiest way. It lists albums with checkboxes, playlists with multi-select, and a live preview. Everything unchecked is **deleted permanently**; there is no archive.
 
 CLI equivalent:
 
 ```powershell
 python library_manager.py --list
-python library_manager.py --dry-run --keep-album "Muse|Black Holes and Revelations" --keep-playlist "16×2=8"
-python library_manager.py --prune --itunes --keep-album "Muse|Black Holes and Revelations" --keep-playlist "16×2=8"
-python library_manager.py --restore "Music/_Archive_2026-12-14_221654"
+python library_manager.py --dry-run --keep-album "Muse|Black Holes and Revelations" --keep-playlist "16x2=8"
+python library_manager.py --prune --itunes --keep-album "Muse|Black Holes and Revelations" --keep-playlist "16x2=8"
 ```
 
 - `--keep-album "Artist|Album"` keeps every track on that album. Album-only (`"Album"`) also works.
 - `--keep-playlist "Name"` keeps every track referenced by that playlist.
-- `--itunes` runs the existing iTunes importer after the move; it removes entries whose files are gone and re-adds the kept library.
-- The dry run shows kept/moved counts and the first files without touching anything.
+- `--itunes` runs the existing iTunes importer after deleting; it removes entries whose files are gone and re-adds the kept library.
+- The dry run shows kept/deleted counts and the first files without touching anything.
 
 ### Import a Playlist from URL
 
 ```bash
 py sync.py playlist <url>
+py sync.py playlist --playlist-url <url> --playlist-url <url>
 ```
 
-Downloads all tracks from an external playlist URL. Supported sources are detected automatically.
+Downloads all tracks from an external playlist. Supported sources are detected automatically, and several links can be imported in one run (each becomes its own playlist).
 
 ---
 
