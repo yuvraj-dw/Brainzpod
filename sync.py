@@ -647,11 +647,11 @@ def fetch_lastfm_track_info(artist, title):
     return info
 
 
-def _fill_missing_metadata(track):
+def _fill_missing_metadata(track, lastfm=None):
     """Last.fm fallback for whatever the primary source didn't provide."""
     if track.get("album") and track.get("duration") and track.get("genre"):
         return track
-    info = fetch_lastfm_track_info(
+    info = lastfm if lastfm is not None else fetch_lastfm_track_info(
         (track.get("artist") or "").strip(),
         (track.get("title") or "").strip(),
     )
@@ -873,18 +873,52 @@ def fetch_spotify_album(query):
     return {"name": album_name, "artist": album_artists, "tracks": tracks}
 
 
-def enrich_metadata(track):
-    # Spotify has the cleanest album/art data, so it leads when keys are set.
-    # JioSaavn still resolves the audio and supplies its verified match.
-    spotify = fetch_spotify_metadata(
-        (track.get("artist") or "").strip(),
-        (track.get("title") or "").strip(),
-    )
-    if spotify.get("duration"):
-        # A known duration makes the JioSaavn verification stricter.
-        track["duration"] = spotify["duration"]
+def _lookup_metadata(track):
+    """Fetch Spotify, JioSaavn and Last.fm metadata for a track concurrently.
 
-    saavn = _jiosaavn_metadata(track)
+    Spotify has the cleanest album/art data, so it leads; JioSaavn resolves
+    the audio and supplies the verified match; Last.fm fills whatever is
+    still missing. JioSaavn verification gets stricter once Spotify supplies
+    the duration, so the JioSaavn search is chained after Spotify inside the
+    same worker. Last.fm runs in a second worker from the start.
+    """
+    artist = (track.get("artist") or "").strip()
+    title = (track.get("title") or "").strip()
+
+    def spotify_then_saavn():
+        spotify = {}
+        try:
+            spotify = fetch_spotify_metadata(artist, title) or {}
+        except Exception:
+            spotify = {}
+        probe = dict(track)
+        if spotify.get("duration"):
+            # A known duration makes the JioSaavn verification stricter.
+            probe["duration"] = spotify["duration"]
+        try:
+            saavn = _jiosaavn_metadata(probe)
+        except Exception:
+            saavn = None
+        return spotify, saavn
+
+    def lastfm_only():
+        try:
+            return fetch_lastfm_track_info(artist, title) or {}
+        except Exception:
+            return {}
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_meta = pool.submit(spotify_then_saavn)
+        fut_lastfm = pool.submit(lastfm_only)
+        spotify, saavn = fut_meta.result()
+        lastfm = fut_lastfm.result()
+    return spotify, saavn, lastfm
+
+
+def enrich_metadata(track):
+    spotify, saavn, lastfm = _lookup_metadata(track)
+    if spotify.get("duration"):
+        track["duration"] = spotify["duration"]
     if saavn:
         track["_saavn"] = saavn
 
@@ -897,7 +931,7 @@ def enrich_metadata(track):
         ):
             if spotify.get(key):
                 track[key] = spotify[key]
-        return _fill_missing_metadata(track)
+        return _fill_missing_metadata(track, lastfm)
 
     if saavn:
         title = html.unescape(saavn.get("song") or "").strip()
@@ -918,7 +952,7 @@ def enrich_metadata(track):
             track["duration"] = float(duration)
         if image:
             track["cover_url"] = re.sub(r"\d+x\d+", "500x500", image)
-        return _fill_missing_metadata(track)
+        return _fill_missing_metadata(track, lastfm)
 
     query = f"{track['title']} {track['artist']}".strip()
 
@@ -1003,7 +1037,7 @@ def enrich_metadata(track):
     except Exception as e:
         print("Metadata fetch failed:", e)
 
-    return _fill_missing_metadata(track)
+    return _fill_missing_metadata(track, lastfm)
 
 
 def is_bad_result(text, expected=""):

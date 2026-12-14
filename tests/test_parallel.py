@@ -12,6 +12,54 @@ def _use_tmp_library(tmp_path, monkeypatch):
                         lambda: tmp_path / "Manifest" / "library.json")
 
 
+def test_enrich_metadata_overlaps_lookups(monkeypatch):
+    import time
+    active = []
+    peak = []
+    lock = threading.Lock()
+
+    def enter(payload):
+        with lock:
+            active.append(1)
+            peak.append(len(active))
+        time.sleep(0.08)
+        with lock:
+            active.pop()
+        return payload
+
+    monkeypatch.setattr(sync, "fetch_spotify_metadata",
+                        lambda a, t: enter({"duration": 160, "title": "S",
+                                            "artist": "A", "album": "Al",
+                                            "cover_url": "c"}))
+    monkeypatch.setattr(sync, "_jiosaavn_metadata",
+                        lambda t: enter({"song": "S", "primary_artists": "A",
+                                         "encrypted_media_url": "x"}))
+    monkeypatch.setattr(sync, "fetch_lastfm_track_info",
+                        lambda a, t: enter({"genre": "Pop"}))
+
+    out = sync.enrich_metadata({"artist": "A", "title": "S"})
+    assert out["album"] == "Al"
+    assert out["_saavn"]["encrypted_media_url"] == "x"
+    assert out["genre"] == "Pop"
+    assert max(peak) > 1
+
+
+def test_enrich_metadata_merge_order_matches_sequential(monkeypatch):
+    monkeypatch.setattr(sync, "fetch_spotify_metadata",
+                        lambda a, t: {"duration": 160, "title": "S",
+                                      "artist": "A", "album": "SP", "cover_url": "s"})
+    monkeypatch.setattr(sync, "_jiosaavn_metadata",
+                        lambda t: {"song": "S", "primary_artists": "A",
+                                   "album": "SA", "encrypted_media_url": "x"})
+    monkeypatch.setattr(sync, "fetch_lastfm_track_info",
+                        lambda a, t: {"album": "LF", "genre": "Pop", "cover_url": "l"})
+    out = sync.enrich_metadata({"artist": "A", "title": "S"})
+    assert out["album"] == "SP"
+    assert out["cover_url"] == "s"
+    assert out["genre"] == "Pop"
+    assert "_saavn" in out
+
+
 def test_playlist_mode_runs_tracks_in_parallel(monkeypatch):
     import sys
     import time

@@ -738,8 +738,11 @@ def test_enrich_metadata_falls_back_to_itunes_and_lastfm():
         }
     }
 
+    def route(url, *args, **kwargs):
+        return lastfm if "audioscrobbler" in url else empty
+
     with patch("sync.fetch_spotify_metadata", return_value={}), \
-         patch("sync.requests.get", side_effect=[empty, empty, empty, lastfm]):
+         patch("sync.requests.get", side_effect=route):
         out = sync.enrich_metadata({"artist": "Radiohead", "title": "Creep"})
 
     assert out["album"] == "Pablo Honey"
