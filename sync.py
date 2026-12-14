@@ -7,7 +7,10 @@ import shutil
 import hashlib
 import base64
 import asyncio
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
+from threading import RLock as _RLock
 import requests
 import subprocess
 from pathlib import Path
@@ -113,6 +116,11 @@ HEADERS = {
 # Hide consoles for ffmpeg / yt-dlp / tasklist when the app is launched with
 # pythonw. Without this Windows creates a console window per child process.
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# Serialises manifest/playlist read-modify-write cycles. Download workers run
+# in threads, so every helper that touches library.json or Playlists/*.json
+# must hold this lock for the whole read->mutate->write.
+_STATE_LOCK = _RLock()
 
 
 def _get_with_retries(url, label="Request", **kwargs):
@@ -1158,7 +1166,10 @@ def manifest_path():
 
 def _atomic_json_write(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
+    # Unique per process/thread so concurrent writers never collide on one
+    # temp file; the final replace() is atomic.
+    tmp = path.with_name(
+        f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
         f.flush()
@@ -1180,18 +1191,20 @@ def _atomic_json_write(path, data):
 
 
 def load_library():
-    try:
-        with open(manifest_path(), encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
-    data.setdefault("version", 1)
-    data.setdefault("tracks", {})
-    return data
+    with _STATE_LOCK:
+        try:
+            with open(manifest_path(), encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+        data.setdefault("version", 1)
+        data.setdefault("tracks", {})
+        return data
 
 
 def save_library(data):
-    _atomic_json_write(manifest_path(), data)
+    with _STATE_LOCK:
+        _atomic_json_write(manifest_path(), data)
 
 
 def playlist_path(name):
@@ -1199,22 +1212,24 @@ def playlist_path(name):
 
 
 def save_playlist(name, keys):
-    _atomic_json_write(
-        playlist_path(name),
-        {"name": name, "tracks": list(dict.fromkeys(keys))},
-    )
+    with _STATE_LOCK:
+        _atomic_json_write(
+            playlist_path(name),
+            {"name": name, "tracks": list(dict.fromkeys(keys))},
+        )
 
 
 def load_playlists():
-    out = {}
-    for path in playlists_dir().glob("*.json"):
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            out[data.get("name") or path.stem] = data.get("tracks", [])
-        except Exception:
-            continue
-    return out
+    with _STATE_LOCK:
+        out = {}
+        for path in playlists_dir().glob("*.json"):
+            try:
+                with open(path, encoding="utf-8") as f:
+                    data = json.load(f)
+                out[data.get("name") or path.stem] = data.get("tracks", [])
+            except Exception:
+                continue
+        return out
 
 
 def track_key(track):
@@ -1347,45 +1362,47 @@ def _remap_playlist_key(old_key, new_key):
 
 
 def register_track(track, path):
-    manifest = load_library()
-    key = track.get("_key") or track_key(track)
-    track["_key"] = key
-    try:
-        rel = str(path.relative_to(MUSIC_DIR))
-    except ValueError:
-        rel = str(path)
-
-    # Keep exactly one manifest record per file/recording: a track first seen
-    # under a text key and later resolved to a Spotify id must not exist twice.
-    for other_key, other in list(manifest["tracks"].items()):
-        if other_key == key:
-            continue
+    with _STATE_LOCK:
+        manifest = load_library()
+        key = track.get("_key") or track_key(track)
+        track["_key"] = key
         try:
-            same_path = (MUSIC_DIR / other["path"]).resolve() == path.resolve()
-        except Exception:
-            same_path = False
-        if same_path or _fuzzy_same(track, other):
-            del manifest["tracks"][other_key]
-            _remap_playlist_key(other_key, key)
+            rel = str(path.relative_to(MUSIC_DIR))
+        except ValueError:
+            rel = str(path)
 
-    previous = manifest["tracks"].get(key) or {}
-    manifest["tracks"][key] = {
-        "path": rel,
-        "title": track.get("title") or "",
-        "artist": track.get("artist") or "",
-        "album": track.get("album") or "",
-        "duration": float(track.get("duration") or 0),
-        "itunes_persistent_id": previous.get("itunes_persistent_id", ""),
-    }
-    save_library(manifest)
+        # Keep exactly one manifest record per file/recording: a track first seen
+        # under a text key and later resolved to a Spotify id must not exist twice.
+        for other_key, other in list(manifest["tracks"].items()):
+            if other_key == key:
+                continue
+            try:
+                same_path = (MUSIC_DIR / other["path"]).resolve() == path.resolve()
+            except Exception:
+                same_path = False
+            if same_path or _fuzzy_same(track, other):
+                del manifest["tracks"][other_key]
+                _remap_playlist_key(other_key, key)
+
+        previous = manifest["tracks"].get(key) or {}
+        manifest["tracks"][key] = {
+            "path": rel,
+            "title": track.get("title") or "",
+            "artist": track.get("artist") or "",
+            "album": track.get("album") or "",
+            "duration": float(track.get("duration") or 0),
+            "itunes_persistent_id": previous.get("itunes_persistent_id", ""),
+        }
+        save_library(manifest)
     return key
 
 
 def add_to_playlist(name, key):
-    keys = load_playlists().get(name, [])
-    if key not in keys:
-        keys.append(key)
-    save_playlist(name, keys)
+    with _STATE_LOCK:
+        keys = load_playlists().get(name, [])
+        if key not in keys:
+            keys.append(key)
+        save_playlist(name, keys)
 
 
 def _audio_duration(path):
