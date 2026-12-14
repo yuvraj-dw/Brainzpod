@@ -558,6 +558,14 @@ def _read_config_silent():
         return {}
 
 
+def _config_workers():
+    data = _read_config_silent()
+    try:
+        return max(1, min(int(data.get("download_workers", 3)), 8))
+    except (TypeError, ValueError):
+        return 3
+
+
 def _write_config_atomic(data):
     tmp = CONFIG_PATH.with_suffix(CONFIG_PATH.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n",
@@ -963,6 +971,10 @@ class CommandWorker(QObject):
             if console_python.is_file():
                 exe = console_python
         argv = [str(exe), "-u", str(SYNC_SCRIPT)] + [str(a) for a in self.args]
+        if not any(a == "--workers" for a in argv) and not any(
+                a in ("migrate", "import", "watch", "--refresh-all-lyrics",
+                      "--refresh-lyrics") for a in argv):
+            argv += ["--workers", str(_config_workers())]
         env = os.environ.copy()
         env.pop("NO_COLOR", None)
         env.update({
@@ -2133,6 +2145,19 @@ class SettingsPage(Page):
         self.itunes_switch = self._switch_row(
             behaviour, "Import into iTunes",
             "Add new downloads to iTunes automatically.")
+        workers_row = QHBoxLayout()
+        workers_row.setSpacing(8)
+        workers_label = label("Parallel downloads")
+        workers_label.setFont(ui_font(10))
+        self.workers = Stepper(3, 1, 8)
+        workers_row.addWidget(workers_label)
+        workers_row.addWidget(self.workers)
+        workers_caption = label("tracks at a time (1–8)", "Caption")
+        workers_caption.setFont(ui_font(8.5))
+        workers_row.addWidget(workers_caption)
+        workers_row.addStretch(1)
+        behaviour.addLayout(workers_row)
+        behaviour.addSpacing(10)
         content_layout.addWidget(behaviour_card)
 
         accounts_card = Card()
@@ -2236,6 +2261,11 @@ class SettingsPage(Page):
         self.verify_switch.setChecked(bool(data.get("verify_downloads", True)))
         self.explicit_switch.setChecked(bool(data.get("prefer_explicit", True)))
         self.itunes_switch.setChecked(bool(data.get("auto_import_itunes", True)))
+        try:
+            workers = int(data.get("download_workers", 3))
+        except (TypeError, ValueError):
+            workers = 3
+        self.workers.setValue(max(1, min(workers, 8)))
         self.lastfm_field.setText(str(data.get("lastfm_user") or ""))
         self.listenbrainz_field.setText(str(data.get("listenbrainz_user") or ""))
         words = data.get("bad_words") or []
@@ -2266,6 +2296,7 @@ class SettingsPage(Page):
         data["verify_downloads"] = self.verify_switch.isChecked()
         data["prefer_explicit"] = self.explicit_switch.isChecked()
         data["auto_import_itunes"] = self.itunes_switch.isChecked()
+        data["download_workers"] = int(self.workers.value_())
         data["lastfm_user"] = self.lastfm_field.text().strip()
         data["listenbrainz_user"] = self.listenbrainz_field.text().strip()
         data["bad_words"] = _parse_bad_words(self.words_box.toPlainText())

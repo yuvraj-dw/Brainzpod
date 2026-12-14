@@ -48,6 +48,57 @@ def _make_window():
         pytest.skip(f"Qt window unavailable: {exc}")
 
 
+def test_settings_round_trips_download_workers(tmp_path, monkeypatch, qapp):
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"music_dir": "./Music", "download_workers": 5, '
+                   '"lastfm_api_key": "secret"}', encoding="utf-8")
+    monkeypatch.setattr(gui, "CONFIG_PATH", cfg)
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    window = _make_window()
+    try:
+        page = window.settings_page
+        assert page.workers.value_() == 5
+        page.workers.setValue(7)
+        page.save()
+        data = json.loads(cfg.read_text(encoding="utf-8"))
+        assert data["download_workers"] == 7
+        assert data["lastfm_api_key"] == "secret"
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_command_worker_appends_workers_flag(tmp_path, monkeypatch):
+    cfg = tmp_path / "config.json"
+    cfg.write_text('{"download_workers": 6}', encoding="utf-8")
+    monkeypatch.setattr(gui, "CONFIG_PATH", cfg)
+
+    captured = {}
+
+    class FakeProc:
+        def __init__(self, *args, **kwargs):
+            import io
+            self.stdout = io.BytesIO()
+
+        def wait(self):
+            return 0
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["cmd"] = list(cmd)
+        return FakeProc()
+
+    monkeypatch.setattr(gui.subprocess, "Popen", fake_popen)
+
+    worker = gui.CommandWorker(["--weekly", "--limit", "20"])
+    worker.start()
+    assert captured["cmd"][-2:] == ["--workers", "6"]
+
+    worker = gui.CommandWorker(["migrate"])
+    worker.start()
+    assert "--workers" not in captured["cmd"]
+
+
 def test_gui_delete_is_permanent(tmp_path, monkeypatch, qapp):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     _write_library(tmp_path)

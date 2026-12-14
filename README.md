@@ -194,6 +194,7 @@ The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube r
   The bulk pass is synced-only: it never downgrades an existing synced tag to plain.
 - New downloads are checked with Shazam (`verify_downloads`) to catch a source that serves the wrong recording; set `"verify_downloads": false` if a regional/translated title is falsely rejected.
 - Leading silence (≥1 s, starting at 0) is detected with ffmpeg and trimmed, and the library duration is updated. This prevents a constant lyric offset on sources with a silent lead-in.
+- Tracks are fetched in parallel (default **3 at a time**), and Spotify/JioSaavn/Last.fm metadata lookups for a track overlap. Set `"download_workers"` in `config.json`, the Settings → Behaviour stepper, or pass `sync.py ... --workers N` (1–8; `1` restores sequential downloads).
 
 ---
 
