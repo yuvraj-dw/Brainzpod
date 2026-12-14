@@ -1536,11 +1536,15 @@ class PlaylistsPage(Page):
         return good, bad
 
     def _update_url_action(self):
-        good, _bad = self._split_urls()
+        good, bad = self._split_urls()
         self.btn_urls.setText(
             f"Import {len(good)} playlist{'' if len(good) == 1 else 's'}")
         self.btn_urls.setEnabled(bool(good) and not self.app.busy)
-        if self.url_error.isVisible():
+        # A disabled button never emits clicked(), so show the reason inline:
+        # otherwise a mistyped or unsupported link looks like a dead button.
+        if bad and not good:
+            self._set_url_error("Unsupported link: " + bad[0])
+        elif self.url_error.isVisible():
             self.url_error.hide()
 
     def _set_url_error(self, message):
@@ -2035,7 +2039,8 @@ class ToolsPage(Page):
             text.addWidget(heading)
             text.addWidget(caption)
             row.addLayout(text, 1)
-            button = secondary_button(button_text, lambda k=key: self._run(k))
+            button = secondary_button(
+                button_text, lambda _checked=False, k=key: self._run(k))
             row.addWidget(button)
             card.body.addLayout(row)
             self.run_controls.append(button)

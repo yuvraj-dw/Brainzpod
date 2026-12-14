@@ -173,6 +173,50 @@ def test_gui_can_delete_everything(tmp_path, monkeypatch, qapp):
         qapp.processEvents()
 
 
+def test_gui_import_button_explains_unsupported_link(tmp_path, monkeypatch, qapp):
+    window = _make_window()
+    try:
+        window.show_page("playlists")
+        window.show()
+        qapp.processEvents()
+        page = window.playlists_page
+        page.urls_box.setPlainText("https://example.com/not-a-playlist")
+        qapp.processEvents()
+        assert not page.btn_urls.isEnabled()
+        assert page.url_error.isVisible()
+        assert "Unsupported" in page.url_error.text()
+
+        page.urls_box.setPlainText(
+            "https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M")
+        qapp.processEvents()
+        assert page.btn_urls.isEnabled()
+        assert not page.url_error.isVisible()
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_gui_tools_buttons_actually_run_their_command(tmp_path, monkeypatch, qapp):
+    window = _make_window()
+    calls = []
+    try:
+        monkeypatch.setattr(
+            window, "run_command",
+            lambda args, label: calls.append((list(args), label)))
+        tools = window.tools_page
+        by_label = {b.text(): b for b in tools.run_controls}
+        by_label["Import"].click()
+        by_label["Dry run"].click()
+        qapp.processEvents()
+        assert calls[0][0] == ["import"]
+        assert calls[1][0] == ["migrate", "--dry-run"]
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
 def test_gui_multi_station_and_link_commands(tmp_path, monkeypatch, qapp):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     _write_library(tmp_path)
