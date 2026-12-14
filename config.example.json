@@ -8,6 +8,7 @@
   "embed_lyrics": true,
   "auto_import_itunes": true,
   "verify_downloads": true,
+  "prefer_explicit": true,
   "bad_words": [
     "slowed",
     "reverb",

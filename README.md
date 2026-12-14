@@ -33,6 +33,7 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 
 - **Dual-Provider Downloading** — Fetches original 320kbps audio streams from JioSaavn first for maximum quality, seamlessly falling back to `yt-dlp` (`.mp3`) if the track isn't available.
 - **Strict Multi-Factor Verification** — Searches JioSaavn by Artist + Title and verifies candidates against official iTunes track lengths, artist names (with diacritic/accent normalization), and title matching. Completely eliminates wrong-song downloads.
+- **Explicit-First Selection** — When JioSaavn has both clean and explicit releases, the explicit version is chosen. If only a clean release exists, that is still used.
 - **Interactive Playlist Generator Menu** — Select from Last.fm Recommendations, Weekly Charts, Mix (Weekly Jams), Neighbours (taste-match), Library Rotation, or ListenBrainz custom playlists.
 - **Dynamic Track Limits** — Adjust playlist track counts on the fly (e.g. typing `limit 50` in the menu), via CLI (`--limit 50`), or persistently in `config.json`.
 - **Download Single Songs & Full Albums** — Search and download by name or paste an album URL.
@@ -132,6 +133,7 @@ Create a `config.json` in the project root:
   "playlist_limit": 20,
   "embed_lyrics": true,
   "verify_downloads": true,
+  "prefer_explicit": true,
   "bad_words": [
     "slowed",
     "reverb",
@@ -158,6 +160,7 @@ Create a `config.json` in the project root:
 | `playlist_limit`     | Default number of tracks per generated playlist (e.g. 20, 50, 100) |
 | `embed_lyrics`       | *(Optional)* Fetch and embed synced LRC when LRCLIB has it, plain lyrics otherwise (`true` by default) |
 | `verify_downloads`   | *(Optional)* Shazam-fingerprint each new download and reject a confident mismatch (`true` by default) |
+| `prefer_explicit`    | *(Optional)* Prefer JioSaavn's explicit release when both explicit and clean exist (`true` by default) |
 | `spotify_client_id`  | *(Optional)* Spotify app client id — improves metadata/artwork coverage |
 | `spotify_client_secret` | *(Optional)* Spotify app secret |
 | `auto_import_itunes` | *(Optional)* Run the iTunes importer after every download (`true` by default; Windows) |

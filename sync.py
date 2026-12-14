@@ -86,6 +86,8 @@ EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
 # Fingerprint-check every download with Shazam. Off = trust source metadata.
 VERIFY_DOWNLOADS = bool(CONFIG.get("verify_downloads", True))
+# Prefer JioSaavn results flagged explicit_content == 1 over clean releases.
+PREFER_EXPLICIT = bool(CONFIG.get("prefer_explicit", True))
 
 HEADERS = {
     "User-Agent": "BrainzPod/1.0",
@@ -1014,13 +1016,21 @@ def titles_match(expected_title, candidate_title):
     return False
 
 
+def _is_explicit_result(item):
+    """True when JioSaavn reports this result as the explicit version."""
+    value = item.get("explicit_content") if item else None
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("1", "true", "yes")
+
+
 def search_jiosaavn(query, expected_artist="", expected_title="", expected_duration=0):
     url = "https://www.jiosaavn.com/api.php"
     params = {
         "__call": "search.getResults",
         "q": query,
         "p": 1,
-        "n": 10,
+        "n": 25,
         "_format": "json",
         "_marker": 0
     }
@@ -1059,6 +1069,11 @@ def search_jiosaavn(query, expected_artist="", expected_title="", expected_durat
                         continue
 
                 score = 100 - dur_diff
+                # Explicit versions are what the user wants whenever both a
+                # clean and an explicit release exist. This bonus dominates
+                # duration/album ties so the explicit copy wins.
+                if PREFER_EXPLICIT and _is_explicit_result(item):
+                    score += 1000
                 if item.get("320kbps") == "true":
                     score += 5
                 album_n = album.lower()
