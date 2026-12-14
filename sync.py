@@ -1671,7 +1671,13 @@ def _log_shazam_unavailable(message):
 
 
 def _make_shazam(Shazam):
-    """Build a Shazam client with a bounded retry policy when shazamio allows it."""
+    """Build a Shazam client with a bounded retry policy when shazamio allows it.
+
+    Returns ``(shazam, http_client)``. shazamio only closes clients it built
+    itself (``Shazam.close()`` is a no-op for an injected ``http_client``), so
+    the caller owns and must close ``http_client``. ``http_client`` is ``None``
+    when the default client is used (Shazam then owns it).
+    """
     try:
         from shazamio.client import HTTPClient
         from aiohttp_retry import ExponentialRetry
@@ -1679,9 +1685,9 @@ def _make_shazam(Shazam):
             attempts=2, start_timeout=0.5, max_timeout=2,
             statuses={500, 502, 503, 504, 429},
         ))
-        return Shazam(http_client=client)
+        return Shazam(http_client=client), client
     except Exception:
-        return Shazam()
+        return Shazam(), None
 
 
 def _verify_audio_identity(path, title, artist):
@@ -1715,7 +1721,7 @@ def _verify_audio_identity(path, title, artist):
             # shazamio defaults to 20 retries with 60s backoff (~12 min on a
             # 503). Cap both the retry count and the whole recognition so a
             # Shazam outage costs seconds, not minutes.
-            shazam = _make_shazam(Shazam)
+            shazam, http_client = _make_shazam(Shazam)
             try:
                 result = loop.run_until_complete(
                     asyncio.wait_for(shazam.recognize(str(path)),
@@ -1731,6 +1737,14 @@ def _verify_audio_identity(path, title, artist):
                         asyncio.wait_for(shazam.close(), timeout=2))
                 except Exception:
                     pass
+                # An injected HTTPClient is not owned by Shazam, so close it
+                # ourselves or aiohttp reports an unclosed session at exit.
+                if http_client is not None:
+                    try:
+                        loop.run_until_complete(
+                            asyncio.wait_for(http_client.close(), timeout=2))
+                    except Exception:
+                        pass
         finally:
             loop.close()
     except Exception:

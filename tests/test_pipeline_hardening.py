@@ -376,6 +376,64 @@ def test_verify_audio_identity_bounds_shazam_retries(tmp_path, monkeypatch):
         assert attempts <= 3
 
 
+def _fake_shazam_with_client(recognize_result=None, sleep=0):
+    """Fake shazamio whose injected HTTPClient is NOT closed by Shazam.close()
+    (matching real shazamio: only clients Shazam built itself are owned)."""
+    import asyncio
+
+    closed = []
+
+    class FakeHTTPClient:
+        def __init__(self, retry_options=None):
+            self.retry_options = retry_options
+
+        async def close(self):
+            closed.append(True)
+
+    class FakeShazam:
+        def __init__(self, http_client=None):
+            self.http_client = http_client
+
+        async def recognize(self, path):
+            if sleep:
+                await asyncio.sleep(sleep)
+            return recognize_result
+
+        async def close(self):
+            return None  # injected client is not ours to close
+
+    client_mod = types.ModuleType("shazamio.client")
+    client_mod.HTTPClient = FakeHTTPClient
+    module = types.ModuleType("shazamio")
+    module.Shazam = FakeShazam
+    module.client = client_mod
+    return module, client_mod, closed
+
+
+def test_verify_audio_identity_closes_injected_http_client(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
+    path = _fingerprint_file(tmp_path)
+    module, client_mod, closed = _fake_shazam_with_client(
+        {"track": {"title": "Reptilia", "subtitle": "The Strokes"}})
+    monkeypatch.setitem(sys.modules, "shazamio", module)
+    monkeypatch.setitem(sys.modules, "shazamio.client", client_mod)
+
+    assert sync._verify_audio_identity(path, "Reptilia", "The Strokes") is True
+    assert closed == [True]
+
+
+def test_verify_audio_identity_closes_client_after_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
+    monkeypatch.setattr(sync, "SHAZAM_TIMEOUT", 0.1)
+    path = _fingerprint_file(tmp_path)
+    module, client_mod, closed = _fake_shazam_with_client(sleep=30)
+    monkeypatch.setitem(sys.modules, "shazamio", module)
+    monkeypatch.setitem(sys.modules, "shazamio.client", client_mod)
+
+    assert sync._verify_audio_identity(path, "Reptilia", "The Strokes") is None
+    assert closed == [True]
+
+
 def test_download_song_deletes_mislabeled_audio_and_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
