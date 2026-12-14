@@ -12,6 +12,49 @@ def _use_tmp_library(tmp_path, monkeypatch):
                         lambda: tmp_path / "Manifest" / "library.json")
 
 
+def test_playlist_mode_runs_tracks_in_parallel(monkeypatch):
+    import sys
+    import time
+    from pathlib import Path
+
+    calls = []
+    lock = threading.Lock()
+
+    def fake_dl(track, playlist=None, **kwargs):
+        with lock:
+            calls.append(track["title"])
+        time.sleep(0.03)
+        return Path("fake.mp3")
+
+    class Silent:
+        @staticmethod
+        def print(*args, **kwargs):
+            return None
+
+    monkeypatch.setattr(sys, "argv", ["sync.py", "playlist", "--weekly",
+                                      "--workers", "4"])
+    monkeypatch.setattr(sync, "download_song", fake_dl)
+    monkeypatch.setattr(sync, "enrich_metadata", lambda t: t)
+    monkeypatch.setattr(sync, "embed_metadata", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "save_playlist", lambda *a, **k: None)
+    monkeypatch.setattr(sync, "auto_import", lambda: None)
+    monkeypatch.setattr(sync, "console", Silent())
+    monkeypatch.setattr(sync, "MUSIC_DIR", Path("."))
+    monkeypatch.setattr(sync, "sanitize", lambda s: s)
+
+    tracks = [{"artist": "A", "title": f"T{i}"} for i in range(4)]
+    playlist = {"title": "P", "tracks": tracks}
+    monkeypatch.setattr(sync, "_station_playlists_from_args",
+                        lambda args, limit: [playlist])
+    monkeypatch.setattr(sync, "track_key", lambda t: t["title"])
+
+    t0 = time.time()
+    sync.main()
+    elapsed = time.time() - t0
+    assert sorted(calls) == ["T0", "T1", "T2", "T3"]
+    assert elapsed < 0.3
+
+
 def test_atomic_json_write_temp_names_are_unique(tmp_path):
     names = []
     real_open = open

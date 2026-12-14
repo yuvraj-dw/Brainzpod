@@ -101,6 +101,8 @@ COMPILATION_MARKERS = (
     "hits", "now that's",
 )
 DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
+# Set from --workers in main(); None means use config download_workers.
+RUN_WORKERS = None
 EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
 # Fingerprint-check every download with Shazam. Off = trust source metadata.
@@ -2527,7 +2529,7 @@ def download_tracks_parallel(tracks, process_track, workers=None):
     ``workers=1`` runs strictly sequentially, exactly like the old loop.
     """
     if workers is None:
-        workers = CONFIG.get("download_workers", 3)
+        workers = RUN_WORKERS if RUN_WORKERS is not None else CONFIG.get("download_workers", 3)
     workers = _clamp_workers(workers)
     if not tracks:
         return []
@@ -2554,7 +2556,7 @@ def download_tracks_parallel(tracks, process_track, workers=None):
 
 
 def _download_album_tracks(tracks, embed_lyrics):
-    for idx, track in enumerate(tracks, start=1):
+    def process(idx, track):
         console.print(
             f"[bold blue][{idx}/{len(tracks)}][/bold blue] "
             f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
@@ -2562,6 +2564,9 @@ def _download_album_tracks(tracks, embed_lyrics):
         mp3 = download_song(track, filename_stem=_album_file_stem(track))
         if mp3:
             embed_metadata(mp3, track, embed_lyrics=embed_lyrics)
+        return mp3
+
+    download_tracks_parallel(tracks, process)
 
 
 def download_album(album_name, embed_lyrics=EMBED_LYRICS):
@@ -3414,7 +3419,7 @@ def _fetch_url_playlists(urls, limit):
 
 
 def main():
-    global AUTO_IMPORT_ITUNES
+    global AUTO_IMPORT_ITUNES, RUN_WORKERS
     parser = argparse.ArgumentParser(description="BrainzPod Music Downloader & Last.fm Playlist Generator")
 
     parser.add_argument(
@@ -3435,6 +3440,13 @@ def main():
         type=int,
         default=None,
         help=f"Target number of tracks per playlist (default: {DEFAULT_LIMIT})"
+    )
+
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Tracks downloaded in parallel (1-8; default: config download_workers or 3)"
     )
 
     parser.add_argument(
@@ -3526,6 +3538,10 @@ def main():
     )
 
     args = parser.parse_args()
+
+    RUN_WORKERS = _clamp_workers(args.workers) if args.workers is not None else None
+    if args.workers is not None and RUN_WORKERS != args.workers:
+        console.print(f"[warning]--workers clamped to {RUN_WORKERS} (valid: 1-8).[/warning]")
 
     if args.no_import:
         AUTO_IMPORT_ITUNES = False
@@ -3658,25 +3674,25 @@ def main():
 
         playlist_keys = []
 
-        for idx, track in enumerate(tracks, start=1):
-
+        def process_track(idx, track, _pname=pname, _tracks=tracks):
             console.print(
-                f"[bold blue][{idx}/{len(tracks)}][/bold blue] "
+                f"[bold blue][{idx}/{len(_tracks)}][/bold blue] "
                 f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
             )
-
-            track = enrich_metadata(track)
-
-            mp3 = download_song(track, playlist=pname)
-
+            enriched = enrich_metadata(track)
+            mp3 = download_song(enriched, playlist=_pname)
             if not mp3:
-                continue
-
-            embed_metadata(mp3, track, embed_lyrics=should_embed_lyrics)
-            playlist_keys.append(track_key(track))
-            downloaded_any = True
-
+                return None
+            embed_metadata(mp3, enriched, embed_lyrics=should_embed_lyrics)
             print("Finished")
+            return enriched
+
+        results = download_tracks_parallel(tracks, process_track)
+        for result in results:
+            if result is None:
+                continue
+            playlist_keys.append(track_key(result))
+            downloaded_any = True
 
         if playlist_keys:
             save_playlist(pname, playlist_keys)
