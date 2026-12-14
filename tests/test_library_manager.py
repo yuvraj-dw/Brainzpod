@@ -65,6 +65,18 @@ def test_prune_deletes_permanently(tmp_path, monkeypatch):
     assert keep["tracks"] == ["b"]
 
 
+def test_prune_can_delete_a_kept_playlists_track(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    _write_library(tmp_path)
+
+    lib, playlists = lm.load_state()
+    plan = lm.plan_prune(lib, playlists, ["Artist|Album A"], ["Keep.json"],
+                         protect_playlist_tracks=False)
+
+    assert {item["key"] for item in plan["kept"]} == {"a"}
+    assert {item["key"] for item in plan["deleted"]} == {"b", "c"}
+
+
 def test_orphan_cover_art_is_removed(tmp_path, monkeypatch):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     _write_library(tmp_path)

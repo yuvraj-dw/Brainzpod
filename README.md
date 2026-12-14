@@ -36,7 +36,7 @@ Works with iPods, Rockbox, Foobar2000, iTunes / Apple Music, Jellyfin, and any o
 - **Dual-Provider Downloading** — Fetches original 320kbps audio streams from JioSaavn first for maximum quality, seamlessly falling back to `yt-dlp` (`.mp3`) if the track isn't available.
 - **Strict Multi-Factor Verification** — Searches JioSaavn by Artist + Title and verifies candidates against official iTunes track lengths, artist names (with diacritic/accent normalization), and title matching. Completely eliminates wrong-song downloads.
 - **Explicit-First Selection** — When JioSaavn has both clean and explicit releases, the explicit version is chosen. If only a clean release exists, that is still used.
-- **Unified GUI & Library Manager** — One Tkinter window for downloads, playlist stations, playlist links, library pruning, settings, and a colourised console. The library manager keeps chosen albums/playlists, permanently deletes the rest, and cleans iTunes.
+- **Unified GUI & Library Manager** - One PyQt6 window for downloads, playlist stations, playlist links, library pruning, settings, and a colourised console. Tick the albums or playlists you want gone; everything else is kept, and iTunes is cleaned up.
 - **Interactive Playlist Generator Menu** — Select from Last.fm Recommendations, Weekly Charts, Mix (Weekly Jams), Neighbours (taste-match), Library Rotation, or ListenBrainz custom playlists.
 - **Dynamic Track Limits** — Adjust playlist track counts on the fly (e.g. typing `limit 50` in the menu), via CLI (`--limit 50`), or persistently in `config.json`.
 - **Download Single Songs & Full Albums** — Search and download by name or paste an album URL.
@@ -94,6 +94,7 @@ entry.
 ### Requirements
 
 - **Python** 3.10+
+- **PyQt6** (desktop interface)
 - **FFmpeg** (for stream downloading and transcoding)
 - **yt-dlp** (YouTube fallback downloader)
 
@@ -127,7 +128,7 @@ pip install yt-dlp
 ### Python Dependencies
 
 ```bash
-pip install yt-dlp requests mutagen pyDes
+pip install PyQt6 yt-dlp requests mutagen pyDes
 ```
 
 > `pyDes` is included locally (`pyDes.py`) but can also be installed via pip. It is used to natively decrypt JioSaavn media URLs.
@@ -198,7 +199,7 @@ The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube r
 
 ## GUI
 
-One window covers everything:
+One PyQt6 window covers everything:
 
 ```powershell
 python brainzpod_gui.py
@@ -210,12 +211,12 @@ or double-click `BrainzPod.bat`.
 |---|---|
 | **Download** | Single song or album; optional lyrics embedding |
 | **Playlists** | Multi-select Last.fm stations, import several playlist links (YouTube, Spotify, Apple Music, JioSaavn, Last.fm), artist radio, lyrics refresh |
-| **Library** | Keep albums/playlists, preview, permanently delete the rest, iTunes cleanup |
+| **Library** | Tick albums/playlists to delete, preview, iTunes cleanup |
 | **Tools** | Import to iTunes, migrate library, migrate dry-run, watch folder |
 | **Settings** | Safe config fields (no secrets shown); restart required after changing `music_dir` |
 | **Activity** | Live colourised output from the running command, with Cancel |
 
-Commands run as background `sync.py` subprocesses; only one runs at a time. The sidebar follows the system light/dark appearance, and every action is also available from the CLI.
+Commands run as background `sync.py` subprocesses; only one runs at a time. The interface follows the system light/dark appearance, with rounded cards, native placeholder search fields, animated switches, and a colourised console.
 
 Playlist stations and links are multi-select: tick several stations and one command syncs them all; paste several links and each becomes its own playlist.
 
@@ -298,7 +299,9 @@ The album is looked up on Spotify first (full tracklist), falling back to the iT
 
 ### Library Manager
 
-The **Library** page is the easiest way. It lists albums with checkboxes, playlists with multi-select, and a live preview. Everything unchecked is **deleted permanently**; there is no archive.
+The **Library** page is the easiest way. It lists albums with checkboxes, playlists with multi-select, and a live preview. **Tick the albums or playlists you want to delete**; everything you leave unticked is kept. There is no archive: deletion is permanent.
+
+Deleted tracks are removed from any kept playlist, so a playlist can end up with fewer tracks.
 
 CLI equivalent:
 

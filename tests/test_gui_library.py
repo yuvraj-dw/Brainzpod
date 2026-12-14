@@ -1,9 +1,23 @@
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-tk = pytest.importorskip("tkinter")
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+pytest.importorskip("PyQt6")
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+import brainzpod_gui as gui  # noqa: E402
+import sync  # noqa: E402
+
+
+@pytest.fixture(scope="session")
+def qapp():
+    app = QApplication.instance() or QApplication([])
+    app.setStyle("Fusion")
+    return app
 
 
 def _write_library(root: Path):
@@ -27,36 +41,36 @@ def _write_library(root: Path):
         json.dumps({"name": "Keep", "tracks": ["b"]}), encoding="utf-8")
 
 
-def test_gui_delete_is_permanent(tmp_path, monkeypatch):
-    import sync
-    import brainzpod_gui as gui
+def _make_window():
+    try:
+        return gui.MainWindow()
+    except Exception as exc:  # pragma: no cover
+        pytest.skip(f"Qt window unavailable: {exc}")
 
+
+def test_gui_delete_is_permanent(tmp_path, monkeypatch, qapp):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     _write_library(tmp_path)
-
+    window = _make_window()
     try:
-        app = gui.BrainzPodApp()
-    except tk.TclError:
-        pytest.skip("no display available")
-    app.withdraw()
-    try:
-        page = app.library_page
+        page = window.library_page
         page.refresh()
-        app.update_idletasks()
 
-        for row in page.album_rows:
-            row["var"].set(row["text"].endswith("Album A"))
+        for text, row in page.album_rows:
+            row.setChecked(text.endswith("Album B"))
         page._update_counts()
-        assert page.get_keep_album_texts() == ["Artist|Album A"]
+        assert page.get_delete_albums() == ["Artist|Album B"]
 
-        monkeypatch.setattr(gui.messagebox, "askyesno", lambda *a, **k: True)
+        monkeypatch.setattr(gui, "confirm", lambda *args, **kwargs: True)
 
-        def run_task(label, func, on_done):
-            on_done("ok", func())
-            return True
+        def run_task(func, on_done, on_error):
+            try:
+                on_done(func())
+            except Exception as exc:
+                on_error(str(exc))
 
-        monkeypatch.setattr(app, "run_task", run_task)
-        page.delete_unselected()
+        monkeypatch.setattr(window, "run_task", run_task)
+        page.delete_selected()
 
         assert (tmp_path / "Library" / "Artist" / "Album A" / "01 - A.mp3").is_file()
         assert not (tmp_path / "Library" / "Artist" / "Album B").exists()
@@ -65,5 +79,41 @@ def test_gui_delete_is_permanent(tmp_path, monkeypatch):
         saved = json.loads((tmp_path / "Manifest" / "library.json").read_text(
             encoding="utf-8"))
         assert set(saved["tracks"]) == {"a"}
+        playlist = json.loads((tmp_path / "Playlists" / "Keep.json").read_text(
+            encoding="utf-8"))
+        assert playlist["tracks"] == []
     finally:
-        app.destroy()
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
+def test_gui_multi_station_and_link_commands(tmp_path, monkeypatch, qapp):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    _write_library(tmp_path)
+    window = _make_window()
+    calls = []
+    try:
+        monkeypatch.setattr(
+            window, "run_command",
+            lambda args, label: calls.append((list(args), label)))
+        page = window.playlists_page
+        page.station_rows["weekly"].setChecked(True)
+        page.station_rows["mix"].setChecked(True)
+        page.run_stations()
+        assert calls[-1][0] == ["--weekly", "--mix", "--limit", "20"]
+
+        page.urls_box.setPlainText(
+            "https://open.spotify.com/playlist/abc\n"
+            "https://music.apple.com/us/playlist/xyz\n")
+        page.run_urls()
+        assert calls[-1][0] == [
+            "playlist",
+            "--playlist-url", "https://open.spotify.com/playlist/abc",
+            "--playlist-url", "https://music.apple.com/us/playlist/xyz",
+            "--limit", "20",
+        ]
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()

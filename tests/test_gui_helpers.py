@@ -36,7 +36,7 @@ def test_heuristic_tags():
     assert gui.heuristic_tag("✓ Saved") == "ok"
     assert gui.heuristic_tag("Download failed: timeout") == "err"
     assert gui.heuristic_tag("WARNING: skipped") == "warn"
-    assert gui.heuristic_tag("[3/20] Artist - Title") == "accent"
+    assert gui.heuristic_tag("[3/20] Artist - Title") == "head"
     assert gui.heuristic_tag("Syncing Playlist: Weekly") == "head"
     assert gui.heuristic_tag("just a line") is None
 

@@ -109,7 +109,15 @@ def resolve_playlist_selection(text, playlists):
 # Planning
 # ---------------------------------------------------------------------------
 
-def plan_prune(lib, playlists, keep_album_texts, keep_playlist_texts):
+def plan_prune(lib, playlists, keep_album_texts, keep_playlist_texts,
+               protect_playlist_tracks=True):
+    """Plan a prune.
+
+    By default a kept playlist also protects every track it references (the
+    CLI contract). Pass ``protect_playlist_tracks=False`` for the GUI's
+    delete-selection model: kept playlist files survive, but tracks from
+    deleted albums are removed from them.
+    """
     catalog = album_catalog(lib)
     warnings = []
     keep_keys = set()
@@ -137,10 +145,10 @@ def plan_prune(lib, playlists, keep_album_texts, keep_playlist_texts):
             continue
         kept_playlists.append(filename)
         for key in playlists[filename]["tracks"]:
-            if key in lib.get("tracks", {}):
-                keep_keys.add(key)
-            else:
+            if key not in lib.get("tracks", {}):
                 warnings.append(f"Playlist {filename} references a track not in the library: {key}")
+            elif protect_playlist_tracks:
+                keep_keys.add(key)
 
     if not keep_keys:
         raise ValueError("Nothing would be kept; refusing to delete the whole library.")
