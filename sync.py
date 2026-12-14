@@ -2512,6 +2512,47 @@ def _album_file_stem(track):
     )
 
 
+def _clamp_workers(value):
+    try:
+        return max(1, min(int(value), 8))
+    except (TypeError, ValueError):
+        return 3
+
+
+def download_tracks_parallel(tracks, process_track, workers=None):
+    """Run ``process_track(idx, track)`` with up to ``workers`` in flight.
+
+    Returns results in input order. ``None`` marks a track that failed or
+    was skipped. A worker hitting an exception does not abort the batch.
+    ``workers=1`` runs strictly sequentially, exactly like the old loop.
+    """
+    if workers is None:
+        workers = CONFIG.get("download_workers", 3)
+    workers = _clamp_workers(workers)
+    if not tracks:
+        return []
+
+    def run(item):
+        idx, track = item
+        try:
+            return process_track(idx, track)
+        except Exception as exc:
+            label = ""
+            if isinstance(track, dict):
+                label = f" {track.get('artist', '')} - {track.get('title', '')}"
+            console.print(
+                f"[warning][{idx}]{label} failed: {exc}[/warning]")
+            return None
+
+    if workers == 1 or len(tracks) == 1:
+        return [run((idx, track)) for idx, track in enumerate(tracks, start=1)]
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run, (idx, track))
+                   for idx, track in enumerate(tracks, start=1)]
+        return [f.result() for f in futures]
+
+
 def _download_album_tracks(tracks, embed_lyrics):
     for idx, track in enumerate(tracks, start=1):
         console.print(

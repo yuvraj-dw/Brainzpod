@@ -35,6 +35,52 @@ def test_atomic_json_write_temp_names_are_unique(tmp_path):
     assert tmps[0] != tmps[1]
 
 
+def test_parallel_helper_preserves_order_and_runs_concurrently():
+    live = []
+    peak = []
+    lock = threading.Lock()
+
+    def work(idx, track):
+        with lock:
+            live.append(idx)
+            peak.append(len(live))
+        import time
+        time.sleep(0.05)
+        with lock:
+            live.remove(idx)
+        return f"{idx}:{track}"
+
+    out = sync.download_tracks_parallel(["a", "b", "c", "d"], work, workers=3)
+    assert out == ["1:a", "2:b", "3:c", "4:d"]
+    assert max(peak) > 1
+
+
+def test_parallel_helper_workers_one_is_sequential():
+    live = 0
+    peak = 0
+
+    def work(idx, track):
+        nonlocal live, peak
+        live += 1
+        peak = max(peak, live)
+        live -= 1
+        return track
+
+    assert sync.download_tracks_parallel(["a", "b", "c"], work, workers=1) == [
+        "a", "b", "c"]
+    assert peak == 1
+
+
+def test_parallel_helper_survives_a_failing_track():
+    def work(idx, track):
+        if idx == 2:
+            raise RuntimeError("boom")
+        return track
+
+    out = sync.download_tracks_parallel(["a", "b", "c"], work, workers=2)
+    assert out == ["a", None, "c"]
+
+
 def test_concurrent_register_track_keeps_every_write(tmp_path, monkeypatch):
     _use_tmp_library(tmp_path, monkeypatch)
     (tmp_path / "Library").mkdir()
