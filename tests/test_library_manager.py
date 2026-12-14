@@ -2,6 +2,8 @@ import json
 import types
 from pathlib import Path
 
+import pytest
+
 import library_manager as lm
 import sync
 
@@ -75,6 +77,27 @@ def test_prune_can_delete_a_kept_playlists_track(tmp_path, monkeypatch):
 
     assert {item["key"] for item in plan["kept"]} == {"a"}
     assert {item["key"] for item in plan["deleted"]} == {"b", "c"}
+
+
+def test_prune_can_empty_the_library(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    _write_library(tmp_path)
+    lib, playlists = lm.load_state()
+
+    with pytest.raises(ValueError):
+        lm.plan_prune(lib, playlists, [], [])
+
+    plan = lm.plan_prune(lib, playlists, [], [], allow_empty=True)
+    assert plan["kept"] == []
+    assert {item["key"] for item in plan["deleted"]} == {"a", "b", "c"}
+
+    report = lm.execute_prune(lib, playlists, plan, itunes=False)
+    assert {item["key"] for item in report["deleted"]} == {"a", "b", "c"}
+
+    saved = json.loads((tmp_path / "Manifest" / "library.json").read_text(
+        encoding="utf-8"))
+    assert saved["tracks"] == {}
+    assert not any((tmp_path / "Library").rglob("*.mp3"))
 
 
 def test_orphan_cover_art_is_removed(tmp_path, monkeypatch):

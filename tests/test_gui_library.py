@@ -88,6 +88,40 @@ def test_gui_delete_is_permanent(tmp_path, monkeypatch, qapp):
         qapp.processEvents()
 
 
+def test_gui_can_delete_everything(tmp_path, monkeypatch, qapp):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    _write_library(tmp_path)
+    window = _make_window()
+    try:
+        page = window.library_page
+        page.refresh()
+        for _text, row in page.album_rows:
+            row.setChecked(True)
+        page._update_counts()
+
+        monkeypatch.setattr(gui, "confirm_empty_library",
+                            lambda *args, **kwargs: True)
+
+        def run_task(func, on_done, on_error):
+            try:
+                on_done(func())
+            except Exception as exc:
+                on_error(str(exc))
+
+        monkeypatch.setattr(window, "run_task", run_task)
+        page.delete_selected()
+
+        saved = json.loads((tmp_path / "Manifest" / "library.json").read_text(
+            encoding="utf-8"))
+        assert saved["tracks"] == {}
+        assert not any((tmp_path / "Library").rglob("*.mp3"))
+        assert not any(p.name.startswith("_Archive_") for p in tmp_path.iterdir())
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.processEvents()
+
+
 def test_gui_multi_station_and_link_commands(tmp_path, monkeypatch, qapp):
     monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
     _write_library(tmp_path)

@@ -301,6 +301,8 @@ The album is looked up on Spotify first (full tracklist), falling back to the iT
 
 The **Library** page is the easiest way. It lists albums with checkboxes, playlists with multi-select, and a live preview. **Tick the albums or playlists you want to delete**; everything you leave unticked is kept. There is no archive: deletion is permanent.
 
+Deleting every album is allowed. The app then shows a second, explicit **Delete Everything** confirmation, leaves an empty manifest, and new downloads repopulate the library. The CLI still refuses an empty keep-set by default.
+
 Deleted tracks are removed from any kept playlist, so a playlist can end up with fewer tracks.
 
 CLI equivalent:

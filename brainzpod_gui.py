@@ -630,6 +630,27 @@ def confirm(parent, title, text):
     return answer == QMessageBox.StandardButton.Yes
 
 
+def confirm_empty_library(parent, plan, selected_playlists):
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Icon.Critical)
+    box.setWindowTitle("Delete the entire library?")
+    box.setText("Every track will be permanently deleted.")
+    details = (f"{len(plan['deleted'])} tracks "
+               f"({_fmt_mb(plan['deleted_bytes'])})")
+    if selected_playlists:
+        details += f" and {selected_playlists} playlist(s)"
+    details += ".\n\nThis cannot be undone."
+    box.setInformativeText(details)
+    delete_button = box.addButton("Delete Everything",
+                                  QMessageBox.ButtonRole.DestructiveRole)
+    delete_button.setObjectName("Danger")
+    delete_button.style().unpolish(delete_button)
+    delete_button.style().polish(delete_button)
+    box.addButton(QMessageBox.StandardButton.Cancel)
+    box.exec()
+    return box.clickedButton() is delete_button
+
+
 # ---------------------------------------------------------------------------
 # Widgets
 # ---------------------------------------------------------------------------
@@ -1842,12 +1863,6 @@ class LibraryPage(Page):
             self._album_selection(item) for item in self.album_items
             if self._album_selection(item) not in delete_albums
         ]
-        if not keep_albums:
-            QMessageBox.warning(
-                self, "Keep at least one album",
-                "Every album is selected. Leave one unselected so the library "
-                "isn't emptied.")
-            return None
         keep_playlists = [
             item["filename"] for item in self.playlist_items
             if item["filename"] not in delete_playlists
@@ -1856,7 +1871,7 @@ class LibraryPage(Page):
             lib, state = self.core.load_state()
             return self.core.plan_prune(
                 lib, state, keep_albums, keep_playlists,
-                protect_playlist_tracks=False)
+                protect_playlist_tracks=False, allow_empty=True)
         except Exception as exc:
             self.summary.setText(f"Could not plan the change: {exc}")
             self.app.fail("Could not plan the change", exc)
@@ -1911,24 +1926,30 @@ class LibraryPage(Page):
             return
         selected_albums = len(self.get_delete_albums())
         selected_playlists = len(self.get_delete_playlists())
-        if plan["deleted"]:
-            headline = (f'Permanently delete {len(plan["deleted"])} tracks '
-                        f'({_fmt_mb(plan["deleted_bytes"])})?')
+        if not plan["kept"]:
+            if not confirm_empty_library(self, plan, selected_playlists):
+                self.app.log("Delete cancelled.", "muted")
+                self.summary.setText("Delete cancelled. Nothing changed.")
+                return
         else:
-            headline = f'Remove {selected_playlists} playlist(s)?'
-        message = (
-            f"{headline}\n\n"
-            f"{selected_albums} album(s) and {selected_playlists} playlist(s) "
-            f"selected.\nKeep {len(plan['kept'])} tracks and "
-            f"{len(plan['kept_playlists'])} playlist(s).\n"
-        )
-        if plan["deleted"]:
-            message += "Deleted tracks are removed from any kept playlist.\n"
-        message += "\nThis cannot be undone."
-        if not confirm(self, "Delete permanently", message):
-            self.app.log("Delete cancelled.", "muted")
-            self.summary.setText("Delete cancelled. Nothing changed.")
-            return
+            if plan["deleted"]:
+                headline = (f'Permanently delete {len(plan["deleted"])} tracks '
+                            f'({_fmt_mb(plan["deleted_bytes"])})?')
+            else:
+                headline = f'Remove {selected_playlists} playlist(s)?'
+            message = (
+                f"{headline}\n\n"
+                f"{selected_albums} album(s) and {selected_playlists} playlist(s) "
+                f"selected.\nKeep {len(plan['kept'])} tracks and "
+                f"{len(plan['kept_playlists'])} playlist(s).\n"
+            )
+            if plan["deleted"]:
+                message += "Deleted tracks are removed from any kept playlist.\n"
+            message += "\nThis cannot be undone."
+            if not confirm(self, "Delete permanently", message):
+                self.app.log("Delete cancelled.", "muted")
+                self.summary.setText("Delete cancelled. Nothing changed.")
+                return
         lib, state = self.core.load_state()
         self.app.run_task(
             lambda: self.core.execute_prune(lib, state, plan,
