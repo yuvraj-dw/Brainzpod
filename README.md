@@ -420,9 +420,35 @@ Deleting a file from `Library/` and running `py sync.py import` (or letting
 including when iTunes copied the file into its own media folder. Re-adding the
 file and running `migrate` + `import` restores it.
 
-iPod: in iTunes, choose **Sync only selected playlists** and tick `All Music` plus
-the generated playlists. A duplicate that still sneaks into iTunes is therefore
-never synced to the device, and the next `import` removes it.
+iPod (automatic sync, files kept on PC): in iTunes, choose **Sync only selected
+playlists** and tick `All Music` plus the generated playlists. A duplicate that
+still sneaks into iTunes is therefore never synced to the device, and the next
+`import` removes it.
+
+### Manual iPod mode (songs stay on the iPod, files deleted from the PC)
+
+Use this for an iPod Touch or any iPod where songs should remain on the device
+after the local files are gone. Stock iTunes sync is a mirror, so the device
+must be switched to manual management first.
+
+1. In iTunes → device → tick **Manually manage music and videos**. iTunes then
+   never removes anything from the iPod on its own.
+2. Weekly: run the playlist sync as usual. Tracks that were already imported
+   before are **skipped** (remembered in `library.json` under `delivered`), so
+   they are not downloaded or added again. The playlist manifest contains only
+   this run's new tracks; the previous playlist in iTunes is deleted and
+   recreated (the old list dies).
+3. Drag the new playlist onto the iPod in iTunes. Delete the old playlist on
+   the iPod in the Music app if you don't want it anymore — removing a playlist
+   does not remove its songs from the iPod.
+4. Delete the local files you no longer need with the **Library** page (or
+   `library_manager.py`). The `delivered` history survives pruning, so future
+   playlists will not re-download or re-add those songs.
+
+Limitation: a new PC-built playlist can only contain tracks that are currently
+on the PC (the new downloads). Previously delivered songs stay in the iPod's
+Music library but are not re-listed in the new weekly playlist. Add them on the
+iPod directly if you want them there too.
 
 The importer uses the Windows iTunes COM interface and needs `pywin32`
 (already listed in `requirements.txt` for Windows).

@@ -1238,6 +1238,7 @@ def load_library():
             data = {}
         data.setdefault("version", 1)
         data.setdefault("tracks", {})
+        data.setdefault("delivered", {})
         return data
 
 
@@ -1342,6 +1343,39 @@ def _fuzzy_same(left, right):
     ld = float(left.get("duration") or 0)
     rd = float(right.get("duration") or 0)
     return not (ld and rd) or abs(ld - rd) <= 3
+
+
+def is_delivered(track):
+    """True when this recording was already imported/delivered once.
+
+    Kept separately from ``tracks`` so it survives permanent pruning: deleting
+    local files must not make a future playlist download/re-add the song that
+    is already on the iPod.
+    """
+    manifest = load_library()
+    delivered = manifest.get("delivered") or {}
+    key = track.get("_key") or track_key(track)
+    if key in delivered:
+        return True
+    for record in delivered.values():
+        if _fuzzy_same(track, record):
+            return True
+    # Backfill: tracks imported before the delivered history existed.
+    for record in manifest["tracks"].values():
+        if record.get("itunes_persistent_id") and _fuzzy_same(track, record):
+            return True
+    return False
+
+
+def mark_delivered(manifest, key, record):
+    delivered = manifest.setdefault("delivered", {})
+    delivered[key] = {
+        "title": record.get("title") or "",
+        "artist": record.get("artist") or "",
+        "album": record.get("album") or "",
+        "duration": float(record.get("duration") or 0),
+        "itunes_persistent_id": record.get("itunes_persistent_id", ""),
+    }
 
 
 def find_library_track(track):
@@ -3268,14 +3302,33 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
         else:
             matched += 1
         record["itunes_persistent_id"] = info["persistent_id"]
+        mark_delivered(manifest, key, record)
         imported[key] = (com, info)
         add_to_playlist("All Music", com, info)
 
+    # Playlists mirror the current manifests: the old weekly list is deleted
+    # and replaced by this run's tracks. "All Music" stays add-only.
     for name, keys in load_playlists().items():
-        for key in keys:
-            entry = imported.get(key)
-            if entry:
-                add_to_playlist(name, entry[0], entry[1])
+        if name == "All Music":
+            continue
+        desired = [imported[k] for k in keys if k in imported]
+        desired_ids = {info["persistent_id"] for _, info in desired}
+        entry = playlists.get(name)
+        if entry is not None and entry["ids"] == desired_ids:
+            continue
+        if dry_run:
+            continue
+        if entry is not None:
+            try:
+                entry["obj"].Delete()
+            except Exception:
+                pass
+            playlists.pop(name, None)
+        if not desired:
+            continue
+        ensure_playlist(name)
+        for com, info in desired:
+            add_to_playlist(name, com, info)
 
     duplicates_removed = 0
     files_deleted = 0
@@ -3721,6 +3774,7 @@ def main():
                 })
 
     downloaded_any = False
+    processed_any = False
     for playlist in playlists:
         pname = sanitize(playlist["title"])
 
@@ -3754,7 +3808,13 @@ def main():
                 f"[bold blue][{idx}/{len(_tracks)}][/bold blue] "
                 f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
             )
+            if is_delivered(track):
+                console.print("  [dim]Already delivered; skipping.[/dim]")
+                return None
             enriched = enrich_metadata(track)
+            if is_delivered(enriched):
+                console.print("  [dim]Already delivered; skipping.[/dim]")
+                return None
             mp3 = download_song(enriched, playlist=_pname)
             if not mp3:
                 return None
@@ -3769,10 +3829,13 @@ def main():
             playlist_keys.append(track_key(result))
             downloaded_any = True
 
-        if playlist_keys:
-            save_playlist(pname, playlist_keys)
+        # Always overwrite the manifest, even when every track was already
+        # delivered: the old playlist must die instead of keeping last week's
+        # list forever.
+        save_playlist(pname, playlist_keys)
+        processed_any = True
 
-    if downloaded_any:
+    if downloaded_any or processed_any:
         auto_import()
 
 

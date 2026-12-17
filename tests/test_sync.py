@@ -1120,3 +1120,42 @@ def test_download_song_rejects_short_jiosaavn_and_falls_back(tmp_path, monkeypat
     assert out == dest
     assert len(calls) == 2
     assert sync._audio_duration(dest) > 100
+
+
+def test_delivered_history_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    manifest = sync.load_library()
+    sync.mark_delivered(manifest, "spotify:abc", {
+        "title": "Starlight",
+        "artist": "Muse",
+        "duration": 240,
+        "itunes_persistent_id": "42",
+    })
+    sync.save_library(manifest)
+
+    assert sync.is_delivered({"title": "Starlight", "artist": "Muse"})
+    assert sync.is_delivered({"title": "Other", "artist": "Muse"}) is False
+
+
+def test_delivered_track_is_skipped_on_playlist_regeneration(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    manifest = sync.load_library()
+    sync.mark_delivered(manifest, "spotify:abc", {
+        "title": "Starlight",
+        "artist": "Muse",
+        "duration": 240,
+    })
+    sync.save_library(manifest)
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["sync.py", "--recommendations", "--no-lyrics", "--no-import"],
+    )
+    with patch("sync.get_lastfm_recommendations", return_value=[{"artist": "Muse", "title": "Starlight"}]), \
+         patch("sync.enrich_metadata") as enrich, \
+         patch("sync.download_song") as download:
+        sync.main()
+
+    enrich.assert_not_called()
+    download.assert_not_called()
+    assert sync.load_playlists()["Recommendations"] == []

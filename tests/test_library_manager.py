@@ -134,3 +134,25 @@ def test_station_flags_build_one_playlist_per_flag(monkeypatch):
 
 def test_no_station_flags_builds_nothing():
     assert sync._station_playlists_from_args(_station_args(), limit=5) == []
+
+
+def test_prune_preserves_delivered_history(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    _write_library(tmp_path)
+    manifest_path = tmp_path / "Manifest" / "library.json"
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data["delivered"] = {
+        "c": {"title": "C", "artist": "Artist", "album": "Album C", "duration": 100},
+    }
+    manifest_path.write_text(json.dumps(data), encoding="utf-8")
+
+    lib, playlists = lm.load_state()
+    plan = lm.plan_prune(
+        lib, playlists, ["Artist|Album A"], ["Keep.json"], allow_empty=True
+    )
+    lm.execute_prune(lib, playlists, plan, itunes=False)
+
+    pruned = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "c" not in pruned["tracks"]
+    assert "c" in pruned["delivered"]
+    assert sync.is_delivered({"title": "C", "artist": "Artist", "duration": 100})
