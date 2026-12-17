@@ -105,6 +105,9 @@ DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
 RUN_WORKERS = None
 EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
+# Skip playlist tracks already present on a connected iPod (prevents duplicate
+# songs when a playlist is dragged on in manual mode).
+SKIP_IPOD_TRACKS = bool(CONFIG.get("skip_ipod_tracks", True))
 # Fingerprint-check every download with Shazam. Off = trust source metadata.
 VERIFY_DOWNLOADS = bool(CONFIG.get("verify_downloads", True))
 # Wall-clock budget for a Shazam fingerprint check. A 503 storm on Shazam's
@@ -3479,6 +3482,261 @@ def watch_library(interval=300, dry_run=False):
             break
 
 
+_IPOD_TRACKS_CACHE = None
+_IPOD_TRACKS_LOADED = False
+
+
+def _itunes_running():
+    try:
+        listing = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq iTunes.exe"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=_NO_WINDOW,
+        ).stdout.lower()
+        return "itunes.exe" in listing
+    except Exception:
+        return False
+
+
+def _ipod_source(app):
+    try:
+        sources = app.Sources
+        for i in range(1, sources.Count + 1):
+            src = sources.Item(i)
+            try:
+                if int(getattr(src, "Kind", 0) or 0) == 2:
+                    return src
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def _ipod_track_info(track):
+    info = _itunes_track_info(track)
+    return {
+        "id": info["persistent_id"],
+        "title": info["name"],
+        "artist": info["artist"],
+        "album": info["album"],
+        "duration": info["duration"],
+    }
+
+
+def scan_ipod(launch=False):
+    """Read the connected iPod's tracks/playlists; {'error': ...} when absent."""
+    try:
+        import win32com.client as win32
+    except Exception:
+        return {"error": "pywin32 is not installed"}
+    if not launch and not _itunes_running():
+        return {"error": "iTunes is not running"}
+    try:
+        app = win32.Dispatch("iTunes.Application")
+    except Exception as e:
+        return {"error": f"iTunes COM unavailable ({e})"}
+    dev = _ipod_source(app)
+    if dev is None:
+        return {"error": "No iPod/device is connected in iTunes"}
+
+    playlists = []
+    tracks = []
+    seen = set()
+    try:
+        pls = dev.Playlists
+        main_pl = None
+        for i in range(1, pls.Count + 1):
+            try:
+                pl = pls.Item(i)
+                name = str(pl.Name)
+                kind = int(getattr(pl, "Kind", 0) or 0)
+                count = int(pl.Tracks.Count)
+            except Exception:
+                continue
+            playlists.append({
+                "name": name,
+                "kind": kind,
+                "tracks": count,
+                "id": _itunes_id(pl),
+            })
+            if kind == 1:
+                main_pl = pl
+        # The main device playlist holds every song; reading only it avoids
+        # walking the same 279 tracks once per playlist.
+        sources = [main_pl] if main_pl is not None else [
+            pls.Item(i) for i in range(1, pls.Count + 1)
+        ]
+        for pl in sources:
+            try:
+                count = int(pl.Tracks.Count)
+            except Exception:
+                continue
+            for j in range(1, count + 1):
+                try:
+                    track = pl.Tracks.Item(j)
+                    key = _itunes_id(track) or f"{track.Name}|{track.Artist}"
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    tracks.append(_ipod_track_info(track))
+                except Exception:
+                    continue
+    except Exception as e:
+        return {"error": f"Could not read iPod ({e})"}
+    return {"device": str(dev.Name), "tracks": tracks, "playlists": playlists}
+
+
+def _ipod_track_index():
+    global _IPOD_TRACKS_CACHE, _IPOD_TRACKS_LOADED
+    if not _IPOD_TRACKS_LOADED:
+        _IPOD_TRACKS_LOADED = True
+        result = scan_ipod(launch=False)
+        _IPOD_TRACKS_CACHE = [] if "error" in result else result.get("tracks", [])
+    return _IPOD_TRACKS_CACHE or []
+
+
+def is_on_ipod(track):
+    """True when the track is already on the connected iPod (no duplicates on drag)."""
+    if not SKIP_IPOD_TRACKS:
+        return False
+    for info in _ipod_track_index():
+        if _fuzzy_same(track, info):
+            return True
+    return False
+
+
+def clean_ipod(fix=False):
+    """Report (and with fix=True remove) duplicate playlists/tracks on the iPod.
+
+    Deleting a playlist never deletes its songs. A duplicate song is removed
+    only after its playlists are pointed at the kept copy.
+    """
+    try:
+        import win32com.client as win32
+    except Exception:
+        return {"error": "pywin32 is not installed"}
+    try:
+        app = win32.Dispatch("iTunes.Application")
+    except Exception as e:
+        return {"error": f"iTunes COM unavailable ({e})"}
+    dev = _ipod_source(app)
+    if dev is None:
+        return {"error": "No iPod/device is connected in iTunes"}
+    try:
+        pls = dev.Playlists
+    except Exception as e:
+        return {"error": f"Could not read iPod ({e})"}
+
+    builtin = {"Music", "Movies", "TV Shows", "Books", "Audiobooks"}
+    groups = {}
+    pls_list = []
+    for i in range(1, pls.Count + 1):
+        try:
+            pl = pls.Item(i)
+            name = str(pl.Name)
+            kind = int(getattr(pl, "Kind", 0) or 0)
+            pid = _itunes_id(pl)
+            count = int(pl.Tracks.Count)
+        except Exception:
+            continue
+        pls_list.append((i, pl, name, kind, pid))
+        if kind == 2 and name not in builtin:
+            groups.setdefault(name, []).append((i, pl, pid, count))
+
+    duplicate_playlists = []
+    for name, items in groups.items():
+        if len(items) < 2:
+            continue
+        ordered = sorted(
+            items,
+            key=lambda item: int(item[2]) if str(item[2]).isdigit() else 0,
+        )
+        keep = ordered[-1]
+        for i, pl, pid, count in ordered[:-1]:
+            duplicate_playlists.append({
+                "name": name, "id": pid, "tracks": count, "keep_id": keep[2],
+            })
+            if fix:
+                try:
+                    pl.Delete()
+                except Exception:
+                    pass
+
+    duplicate_tracks = []
+    main = next((pl for i, pl, name, kind, pid in pls_list if kind == 1), None)
+    if main is not None:
+        entries = []
+        try:
+            total = int(main.Tracks.Count)
+        except Exception:
+            total = 0
+        for i in range(1, total + 1):
+            try:
+                track = main.Tracks.Item(i)
+                info = _itunes_track_info(track)
+                info["obj"] = track
+                entries.append(info)
+            except Exception:
+                continue
+        by_pair = {}
+        for info in entries:
+            pair = (clean_str(info["name"]), clean_str(info["artist"]))
+            by_pair.setdefault(pair, []).append(info)
+        for group in by_pair.values():
+            if len(group) < 2:
+                continue
+            kept = []
+            for info in group:
+                twin = next(
+                    (
+                        k for k in kept
+                        if not info["duration"] or not k["duration"]
+                        or abs(info["duration"] - k["duration"]) <= 1.5
+                    ),
+                    None,
+                )
+                if twin is None:
+                    kept.append(info)
+                    continue
+                duplicate_tracks.append({
+                    "name": info["name"],
+                    "artist": info["artist"],
+                    "duration": info["duration"],
+                })
+                if not fix:
+                    continue
+                for i, pl, name, kind, pid in pls_list:
+                    if kind != 2:
+                        continue
+                    try:
+                        ids = {
+                            _itunes_id(pl.Tracks.Item(j))
+                            for j in range(1, pl.Tracks.Count + 1)
+                        }
+                    except Exception:
+                        continue
+                    if info["persistent_id"] in ids and twin["persistent_id"] not in ids:
+                        try:
+                            pl.AddTrack(twin["obj"])
+                        except Exception:
+                            pass
+                try:
+                    info["obj"].Delete()
+                except Exception:
+                    pass
+
+    return {
+        "device": str(dev.Name),
+        "playlists": len(pls_list),
+        "duplicate_playlists": duplicate_playlists,
+        "duplicate_tracks": duplicate_tracks,
+        "fixed": bool(fix),
+    }
+
+
 def _station_playlists_from_args(args, limit):
     """Build a playlist list from every station flag that was passed.
 
@@ -3658,6 +3916,12 @@ def main():
     )
 
     parser.add_argument(
+        "--fix",
+        action="store_true",
+        help="For device: remove duplicate playlists/tracks found on the connected iPod"
+    )
+
+    parser.add_argument(
         "--playlist-url",
         action="append",
         default=[],
@@ -3704,6 +3968,19 @@ def main():
 
     if args.mode == "watch":
         watch_library(interval=args.interval, dry_run=args.dry_run)
+        return
+
+    if args.mode == "device":
+        result = clean_ipod(fix=args.fix)
+        if "error" in result:
+            console.print(f"[danger]iPod:[/danger] {result['error']}")
+        else:
+            console.print(f"[success]iPod:[/success] {result['device']}")
+            console.print(
+                f"duplicate playlists: {len(result['duplicate_playlists'])} | "
+                f"duplicate tracks: {len(result['duplicate_tracks'])}"
+                + (" (fixed)" if result["fixed"] else " (report only, use --fix)")
+            )
         return
 
     if args.mode == "song":
@@ -3808,11 +4085,11 @@ def main():
                 f"[bold blue][{idx}/{len(_tracks)}][/bold blue] "
                 f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
             )
-            if is_delivered(track):
+            if is_delivered(track) or is_on_ipod(track):
                 console.print("  [dim]Already delivered; skipping.[/dim]")
                 return None
             enriched = enrich_metadata(track)
-            if is_delivered(enriched):
+            if is_delivered(enriched) or is_on_ipod(enriched):
                 console.print("  [dim]Already delivered; skipping.[/dim]")
                 return None
             mp3 = download_song(enriched, playlist=_pname)

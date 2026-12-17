@@ -1,7 +1,14 @@
 import json
 import threading
 
+import pytest
+
 import sync
+
+
+@pytest.fixture(autouse=True)
+def _no_ipod_scan(monkeypatch):
+    monkeypatch.setattr(sync, "SKIP_IPOD_TRACKS", False)
 
 
 def _use_tmp_library(tmp_path, monkeypatch):

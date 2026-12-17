@@ -2017,6 +2017,9 @@ class ToolsPage(Page):
          "Dry run", "migrate_dry"),
         ("Watch folder", "Poll for new files until you press Cancel in Activity.",
          "Start watching", "watch"),
+        ("Clean iPod", "Remove duplicate playlists and duplicate songs from the "
+         "connected iPod. Songs stay on the device.",
+         "Clean iPod", "clean_ipod"),
     ]
 
     def __init__(self, app):
@@ -2071,6 +2074,14 @@ class ToolsPage(Page):
                                  "Migrate library (dry run)")
         elif key == "watch":
             self.app.run_command(["watch"], "Watch music folder")
+        elif key == "clean_ipod":
+            if not confirm(
+                    self, "Clean iPod",
+                    "Remove duplicate playlists and duplicate songs from the connected iPod?\n\n"
+                    "Songs stay on the device; only duplicate playlists and duplicate copies are removed."):
+                self.app.log("Clean iPod cancelled.", "muted")
+                return
+            self.app.run_command(["device", "--fix"], "Clean iPod")
 
 
 class SettingsPage(Page):

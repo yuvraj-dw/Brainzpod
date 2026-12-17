@@ -26,6 +26,8 @@ def _disable_itunes_import(monkeypatch):
     monkeypatch.setattr(sync, "AUTO_IMPORT_ITUNES", False)
     # Fingerprint checks hit the network; dedicated tests opt back in.
     monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", False)
+    # Device scans need a connected iPod; unit tests run without one.
+    monkeypatch.setattr(sync, "SKIP_IPOD_TRACKS", False)
 
 
 def test_format_album_filename_single_disc_zero_padded():
@@ -1159,3 +1161,12 @@ def test_delivered_track_is_skipped_on_playlist_regeneration(tmp_path, monkeypat
     enrich.assert_not_called()
     download.assert_not_called()
     assert sync.load_playlists()["Recommendations"] == []
+
+
+def test_is_on_ipod_matches_device_track(monkeypatch):
+    tracks = [{"title": "Starlight", "artist": "Muse", "duration": 240}]
+    monkeypatch.setattr(sync, "SKIP_IPOD_TRACKS", True)
+    monkeypatch.setattr(sync, "_ipod_track_index", lambda: tracks)
+
+    assert sync.is_on_ipod({"title": "Starlight", "artist": "Muse"})
+    assert sync.is_on_ipod({"title": "Other", "artist": "Muse"}) is False
