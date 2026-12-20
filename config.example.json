@@ -8,6 +8,7 @@
   "embed_lyrics": true,
   "auto_import_itunes": true,
   "skip_ipod_tracks": true,
+  "playlist_include_existing": true,
   "verify_downloads": true,
   "prefer_explicit": true,
   "bad_words": [

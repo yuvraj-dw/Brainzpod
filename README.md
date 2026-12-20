@@ -179,6 +179,7 @@ Create a `config.json` in the project root:
 | `spotify_client_secret` | *(Optional)* Spotify app secret |
 | `auto_import_itunes` | *(Optional)* Run the iTunes importer after every download (`true` by default; Windows) |
 | `skip_ipod_tracks`  | *(Optional)* Skip playlist tracks already on the connected iPod so dragging never duplicates them (`true` by default) |
+| `playlist_include_existing` | *(Optional)* Reuse existing local library tracks in regenerated playlists instead of skipping them (`true` by default; set `false` for new-only lists when dragging manually) |
 | `bad_words`          | Keywords that filter out unwanted remixes, bootlegs, B-sides, instrumentals and karaoke from search results |
 
 The `bad_words` list is case-insensitive and filters both JioSaavn and YouTube results.
@@ -434,12 +435,11 @@ must be switched to manual management first.
 
 1. In iTunes → device → tick **Manually manage music and videos**. iTunes then
    never removes anything from the iPod on its own.
-2. Weekly: run the playlist sync as usual. Tracks that were already imported
-   before are **skipped** (remembered in `library.json` under `delivered`), and
-   when the iPod is connected, tracks already on the device are skipped too
-   (`skip_ipod_tracks`), so they are not downloaded or added again. The playlist
-   manifest contains only this run's new tracks; the previous playlist in
-   iTunes is deleted and recreated (the old list dies).
+2. Weekly: run the playlist sync as usual. Tracks already in the local Library
+   (including album tracks) are **reused without downloading again** and stay
+   in the playlist, so the playlist stays complete. Only tracks whose local
+   files were pruned (or that are on the iPod with no local file) are skipped.
+   The previous playlist in iTunes is deleted and recreated with the new list.
 3. Drag the new playlist onto the iPod in iTunes. Delete the old playlist on
    the iPod in the Music app if you don't want it anymore - removing a playlist
    does not remove its songs from the iPod.
@@ -448,9 +448,11 @@ must be switched to manual management first.
    playlists will not re-download or re-add those songs.
 
 Manual drags never dedupe against the device: dragging a playlist that contains
-songs already on the iPod copies those songs again. Only drag playlists made by
-a fresh sync, and do not drag the existing `All Music`/weekly playlists after an
-"entire library" sync. If duplicates ever appear, run:
+songs already on the iPod copies those songs again. For manual drags set
+`"playlist_include_existing": false` (new-only playlists) or use automatic
+iTunes sync. Only drag playlists made by a fresh sync, and do not drag the
+existing `All Music`/weekly playlists after an "entire library" sync. If
+duplicates ever appear, run:
 
 ```bash
 py sync.py device          # report duplicate playlists/songs on the iPod
@@ -461,10 +463,11 @@ The same action is on the GUI's **Tools -> Clean iPod** button. Deleting a
 playlist never deletes its songs; duplicate songs are removed only after their
 playlists are pointed at the kept copy.
 
-Limitation: a new PC-built playlist can only contain tracks that are currently
-on the PC (the new downloads). Previously delivered songs stay in the iPod's
-Music library but are not re-listed in the new weekly playlist. Add them on the
-iPod directly if you want them there too.
+Limitation: a new playlist includes every track that still exists in the local
+Library (existing + new). Once a track is pruned from the PC it stays on the
+iPod but is no longer included in PC-built playlists. Previously delivered
+songs with no local file are not re-listed; add them on the iPod directly if
+you want them there too.
 
 The importer uses the Windows iTunes COM interface and needs `pywin32`
 (already listed in `requirements.txt` for Windows).

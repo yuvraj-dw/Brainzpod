@@ -1163,6 +1163,38 @@ def test_delivered_track_is_skipped_on_playlist_regeneration(tmp_path, monkeypat
     assert sync.load_playlists()["Recommendations"] == []
 
 
+def test_existing_local_track_stays_in_regenerated_playlist(tmp_path, monkeypatch):
+    monkeypatch.setattr(sync, "MUSIC_DIR", tmp_path)
+    path = tmp_path / "Library" / "Muse" / "Starlight.mp3"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"audio")
+    key = "spotify:abc"
+    manifest = sync.load_library()
+    manifest["tracks"][key] = {
+        "path": str(path.relative_to(tmp_path)),
+        "title": "Starlight",
+        "artist": "Muse",
+        "album": "Black Holes",
+        "duration": 240.0,
+        "itunes_persistent_id": "42",
+    }
+    sync.mark_delivered(manifest, key, manifest["tracks"][key])
+    sync.save_library(manifest)
+
+    monkeypatch.setattr(
+        "sys.argv",
+        ["sync.py", "--recommendations", "--no-lyrics", "--no-import"],
+    )
+    with patch("sync.get_lastfm_recommendations", return_value=[{"artist": "Muse", "title": "Starlight"}]), \
+         patch("sync.enrich_metadata") as enrich, \
+         patch("sync.download_song") as download:
+        sync.main()
+
+    enrich.assert_not_called()
+    download.assert_not_called()
+    assert sync.load_playlists()["Recommendations"] == [key]
+
+
 def test_is_on_ipod_matches_device_track(monkeypatch):
     tracks = [{"title": "Starlight", "artist": "Muse", "duration": 240}]
     monkeypatch.setattr(sync, "SKIP_IPOD_TRACKS", True)

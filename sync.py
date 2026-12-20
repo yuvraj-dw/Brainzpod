@@ -108,6 +108,10 @@ AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
 # Skip playlist tracks already present on a connected iPod (prevents duplicate
 # songs when a playlist is dragged on in manual mode).
 SKIP_IPOD_TRACKS = bool(CONFIG.get("skip_ipod_tracks", True))
+# Existing local library tracks are reused in regenerated playlists (not
+# re-downloaded) so the playlist stays complete. Set false for new-only lists
+# when dragging manually in iPod manual mode.
+PLAYLIST_INCLUDE_EXISTING = bool(CONFIG.get("playlist_include_existing", True))
 # Fingerprint-check every download with Shazam. Off = trust source metadata.
 VERIFY_DOWNLOADS = bool(CONFIG.get("verify_downloads", True))
 # Wall-clock budget for a Shazam fingerprint check. A 503 storm on Shazam's
@@ -1379,6 +1383,24 @@ def mark_delivered(manifest, key, record):
         "duration": float(record.get("duration") or 0),
         "itunes_persistent_id": record.get("itunes_persistent_id", ""),
     }
+
+
+def find_local_key(track):
+    """Manifest key of an existing local file for this recording, if any."""
+    manifest = load_library()
+    tracks = manifest["tracks"]
+    key = track.get("_key") or track_key(track)
+    ordered = [key] if key in tracks else []
+    if not any((MUSIC_DIR / tracks[k]["path"]).exists() for k in ordered):
+        for candidate, record in tracks.items():
+            if candidate not in ordered and _fuzzy_same(track, record):
+                ordered.append(candidate)
+                break
+    for candidate in ordered:
+        record = tracks.get(candidate)
+        if record and (MUSIC_DIR / record["path"]).exists():
+            return candidate
+    return None
 
 
 def find_library_track(track):
@@ -4085,10 +4107,20 @@ def main():
                 f"[bold blue][{idx}/{len(_tracks)}][/bold blue] "
                 f"[bold white]{track['artist']}[/bold white] - [dim]{track['title']}[/dim]"
             )
+            if PLAYLIST_INCLUDE_EXISTING:
+                local_key = find_local_key(track)
+                if local_key:
+                    console.print("  [dim]Using existing library track.[/dim]")
+                    return local_key
             if is_delivered(track) or is_on_ipod(track):
                 console.print("  [dim]Already delivered; skipping.[/dim]")
                 return None
             enriched = enrich_metadata(track)
+            if PLAYLIST_INCLUDE_EXISTING:
+                local_key = find_local_key(enriched)
+                if local_key:
+                    console.print("  [dim]Using existing library track.[/dim]")
+                    return local_key
             if is_delivered(enriched) or is_on_ipod(enriched):
                 console.print("  [dim]Already delivered; skipping.[/dim]")
                 return None
@@ -4097,13 +4129,13 @@ def main():
                 return None
             embed_metadata(mp3, enriched, embed_lyrics=should_embed_lyrics)
             print("Finished")
-            return enriched
+            return track_key(enriched)
 
         results = download_tracks_parallel(tracks, process_track)
         for result in results:
             if result is None:
                 continue
-            playlist_keys.append(track_key(result))
+            playlist_keys.append(result)
             downloaded_any = True
 
         # Always overwrite the manifest, even when every track was already
