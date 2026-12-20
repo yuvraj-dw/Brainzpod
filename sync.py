@@ -3265,21 +3265,31 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
                     ids.add(_itunes_id(pl.Tracks.Item(j)))
             except Exception:
                 pass
-            playlists[name] = {"obj": pl, "ids": ids}
+            playlists.setdefault(name, []).append({"obj": pl, "ids": ids})
     except Exception:
         pass
 
     def ensure_playlist(name):
-        if name in playlists:
-            return playlists[name]
+        entries = playlists.get(name) or []
+        if entries:
+            keep = entries[0]
+            for extra in entries[1:]:
+                if not dry_run:
+                    try:
+                        extra["obj"].Delete()
+                    except Exception as e:
+                        console.print(f"[warning]Could not delete duplicate playlist {name}: {e}[/warning]")
+            playlists[name] = [keep]
+            return keep
         obj = None
         if not dry_run:
             try:
                 obj = app.CreatePlaylist(name)
             except Exception:
                 obj = None
-        playlists[name] = {"obj": obj, "ids": set()}
-        return playlists[name]
+        entry = {"obj": obj, "ids": set()}
+        playlists[name] = [entry]
+        return entry
 
     def add_to_playlist(name, com, info):
         entry = ensure_playlist(name)
@@ -3331,26 +3341,42 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
         imported[key] = (com, info)
         add_to_playlist("All Music", com, info)
 
-    # Playlists mirror the current manifests: the old weekly list is deleted
-    # and replaced by this run's tracks. "All Music" stays add-only.
+    # Playlists mirror the current manifests: old same-name playlists are
+    # removed and one fresh list is created with this run's tracks. "All Music"
+    # stays add-only.
     for name, keys in load_playlists().items():
         if name == "All Music":
             continue
         desired = [imported[k] for k in keys if k in imported]
         desired_ids = {info["persistent_id"] for _, info in desired}
-        entry = playlists.get(name)
-        if entry is not None and entry["ids"] == desired_ids:
-            continue
+        pl_entries = playlists.get(name, [])
         if dry_run:
             continue
-        if entry is not None:
+        if not desired:
+            for entry in pl_entries:
+                try:
+                    entry["obj"].Delete()
+                except Exception as e:
+                    console.print(f"[warning]Could not delete playlist {name}: {e}[/warning]")
+            playlists.pop(name, None)
+            continue
+        matching = next((e for e in pl_entries if e["ids"] == desired_ids), None)
+        if matching is not None:
+            for entry in pl_entries:
+                if entry is matching:
+                    continue
+                try:
+                    entry["obj"].Delete()
+                except Exception as e:
+                    console.print(f"[warning]Could not delete duplicate playlist {name}: {e}[/warning]")
+            playlists[name] = [matching]
+            continue
+        for entry in pl_entries:
             try:
                 entry["obj"].Delete()
-            except Exception:
-                pass
-            playlists.pop(name, None)
-        if not desired:
-            continue
+            except Exception as e:
+                console.print(f"[warning]Could not delete playlist {name}: {e}[/warning]")
+        playlists.pop(name, None)
         ensure_playlist(name)
         for com, info in desired:
             add_to_playlist(name, com, info)
@@ -3390,13 +3416,14 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
                 duplicates_removed += 1
                 if dry_run:
                     continue
-                for name, entry in playlists.items():
-                    if info["persistent_id"] in entry["ids"] and keeper[1]["persistent_id"] not in entry["ids"]:
-                        try:
-                            entry["obj"].AddTrack(keeper[0])
-                            entry["ids"].add(keeper[1]["persistent_id"])
-                        except Exception:
-                            pass
+                for name, entries_list in playlists.items():
+                    for entry in entries_list:
+                        if info["persistent_id"] in entry["ids"] and keeper[1]["persistent_id"] not in entry["ids"]:
+                            try:
+                                entry["obj"].AddTrack(keeper[0])
+                                entry["ids"].add(keeper[1]["persistent_id"])
+                            except Exception:
+                                pass
                 try:
                     com.Delete()
                 except Exception:
@@ -3631,10 +3658,11 @@ def is_on_ipod(track):
 
 
 def clean_ipod(fix=False):
-    """Report (and with fix=True remove) duplicate playlists/tracks on the iPod.
+    """Report (and with fix=True clean) duplicate playlists/tracks on the iPod.
 
-    Deleting a playlist never deletes its songs. A duplicate song is removed
-    only after its playlists are pointed at the kept copy.
+    Device playlists cannot be deleted directly through COM; with fix=True the
+    duplicate playlists are cleaned in iTunes first and an iPod sync is started,
+    which reconciles the device. Deleting a playlist never deletes its songs.
     """
     try:
         import win32com.client as win32
@@ -3681,11 +3709,52 @@ def clean_ipod(fix=False):
             duplicate_playlists.append({
                 "name": name, "id": pid, "tracks": count, "keep_id": keep[2],
             })
-            if fix:
-                try:
-                    pl.Delete()
-                except Exception:
-                    pass
+
+    # Device playlists cannot be deleted directly through COM (Delete returns
+    # E_FAIL). Instead clean duplicate playlists in the iTunes library, then
+    # let iTunes sync the device, which removes the stale copies.
+    if fix and duplicate_playlists:
+        try:
+            import_to_itunes(dry_run=False)
+        except Exception as e:
+            console.print(f"[warning]iTunes playlist cleanup failed: {e}[/warning]")
+        try:
+            dev.UpdateIPod()
+        except Exception as e:
+            console.print(f"[warning]iPod sync could not be started: {e}[/warning]")
+        for _ in range(30):
+            time.sleep(2)
+            try:
+                current = dev.Playlists
+                current_groups = {}
+                for i in range(1, current.Count + 1):
+                    pl = current.Item(i)
+                    if int(getattr(pl, "Kind", 0) or 0) != 2:
+                        continue
+                    name = str(pl.Name)
+                    if name in builtin:
+                        continue
+                    current_groups.setdefault(name, []).append(
+                        (_itunes_id(pl), int(pl.Tracks.Count))
+                    )
+                remaining = []
+                for name, items in current_groups.items():
+                    if len(items) > 1:
+                        ordered = sorted(
+                            items,
+                            key=lambda item: int(item[0]) if str(item[0]).isdigit() else 0,
+                        )
+                        for pid, count in ordered[:-1]:
+                            remaining.append({
+                                "name": name, "id": pid, "tracks": count,
+                                "keep_id": ordered[-1][0],
+                            })
+                if not remaining:
+                    duplicate_playlists = []
+                    break
+                duplicate_playlists = remaining
+            except Exception:
+                break
 
     duplicate_tracks = []
     main = next((pl for i, pl, name, kind, pid in pls_list if kind == 1), None)

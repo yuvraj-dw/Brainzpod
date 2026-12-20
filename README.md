@@ -456,11 +456,12 @@ duplicates ever appear, run:
 
 ```bash
 py sync.py device          # report duplicate playlists/songs on the iPod
-py sync.py device --fix    # remove duplicates (keeps the newest playlist and one copy of each song)
+py sync.py device --fix    # clean duplicate iTunes playlists and trigger an iPod sync
 ```
 
 The same action is on the GUI's **Tools -> Clean iPod** button. Deleting a
-playlist never deletes its songs; duplicate songs are removed only after their
+playlist never deletes its songs; duplicate device playlists are removed when
+iTunes syncs the cleaned library. Duplicate songs are removed only after their
 playlists are pointed at the kept copy.
 
 Limitation: a new playlist includes every track that still exists in the local
