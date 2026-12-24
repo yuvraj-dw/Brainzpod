@@ -137,18 +137,20 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # in threads, so every helper that touches library.json or Playlists/*.json
 # must hold this lock for the whole read->mutate->write.
 _STATE_LOCK = _RLock()
+# JioSaavn resets TLS connections under parallel bursts; serialise its searches.
+_JIOSAAVN_LOCK = threading.Lock()
 
 
-def _get_with_retries(url, label="Request", **kwargs):
-    """GET with a few retries for transient TLS/connection failures."""
+def _get_with_retries(url, label="Request", attempts=3, **kwargs):
+    """GET with exponential-backoff retries for transient TLS/connection failures."""
     last_error = None
-    for attempt in range(3):
+    for attempt in range(attempts):
         try:
             return requests.get(url, **kwargs)
         except requests.exceptions.RequestException as exc:
             last_error = exc
-            if attempt < 2:
-                time.sleep(0.8 * (attempt + 1))
+            if attempt < attempts - 1:
+                time.sleep(min(4.0, 0.8 * (2 ** attempt)))
     print(f"{label} failed:", last_error)
     return None
 
@@ -526,6 +528,38 @@ def get_lastfm_weekly_tracks(limit=20):
     return []
 
 
+def _clean_yt_uploader(uploader):
+    name = (uploader or "").strip()
+    name = re.sub(r"\s*-\s*Topic\s*$", "", name, flags=re.I)
+    name = re.sub(r"\s*Official\s+YouTube\s+Channel\s*$", "", name, flags=re.I)
+    name = re.sub(r"\s*Official\s+Channel\s*$", "", name, flags=re.I)
+    name = re.sub(r"\s*YouTube\s+Channel\s*$", "", name, flags=re.I)
+    name = re.sub(r"\s*公式(?:YouTube)?チャンネル\s*$", "", name, flags=re.I)
+    name = re.sub(r"\s+official\s*$", "", name, flags=re.I)
+    return name.strip()
+
+
+def _clean_yt_title(title, artist):
+    t = title or ""
+    t = re.sub(
+        r"[\(\[【]\s*(?:official|music video|mv|lyrics?|audio|hd|4k|公式)[^\)\]】]*[\)\]】]",
+        " ", t, flags=re.I,
+    )
+    t = re.sub(r"\s*(?:music video|official video|mv)\s*$", " ", t, flags=re.I)
+    if artist:
+        for sep in (" / ", " - ", " – "):
+            if sep in t:
+                parts = [p.strip() for p in t.split(sep)]
+                parts = [
+                    p for p in parts
+                    if p and clean_str(artist) not in clean_str(p) and "公式" not in p
+                ]
+                if parts:
+                    t = " ".join(parts)
+                break
+    return " ".join(t.split())
+
+
 def get_youtube_tracks(url):
     console.print(f"  [info]Parsing YouTube Playlist:[/info] {url}")
     cmd = [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--dump-json",
@@ -548,7 +582,8 @@ def get_youtube_tracks(url):
                 playlist_title = data["playlist_title"]
             
             title = data.get("title", "").strip()
-            artist = data.get("uploader", "").strip()
+            artist = _clean_yt_uploader(data.get("uploader", "").strip())
+            title = _clean_yt_title(title, artist)
             if title and title != "[Private video]" and title != "[Deleted video]":
                 tracks.append({"title": title, "artist": artist})
         except:
@@ -1187,10 +1222,18 @@ def search_jiosaavn(query, expected_artist="", expected_title="", expected_durat
         "_format": "json",
         "_marker": 0
     }
-    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}
+    headers = {"User-Agent": "Mozilla/5.0", "Accept": "application/json",
+               "Connection": "close"}
     try:
-        r = _get_with_retries(url, label="JioSaavn search", params=params,
-                              headers=headers, timeout=20)
+        r = None
+        for host in ("https://www.jiosaavn.com/api.php",
+                     "https://jiosaavn.com/api.php",
+                     "https://www.saavn.com/api.php"):
+            with _JIOSAAVN_LOCK:
+                r = _get_with_retries(host, label="JioSaavn search", attempts=3,
+                                      params=params, headers=headers, timeout=20)
+            if r is not None:
+                break
         if r is None:
             return None
         if r.status_code == 200:
@@ -1813,6 +1856,10 @@ def _make_shazam(Shazam):
         return Shazam(), None
 
 
+def _has_non_latin(text):
+    return any(ord(ch) > 0x024F for ch in (text or ""))
+
+
 def _verify_audio_identity(path, title, artist):
     """Fingerprint the file with Shazam: True/False, or None when it can't tell.
 
@@ -1821,6 +1868,11 @@ def _verify_audio_identity(path, title, artist):
     never blocks the pipeline.
     """
     if not VERIFY_DOWNLOADS:
+        return None
+    # Shazam frequently returns romanized/translated metadata for non-Latin
+    # songs (e.g. 槇原敬之 -> Noriyuki Makihara), which would falsely reject a
+    # correct download; treat those as inconclusive.
+    if _has_non_latin(title) or _has_non_latin(artist):
         return None
 
     path = Path(path)
@@ -1879,6 +1931,8 @@ def _verify_audio_identity(path, title, artist):
     heard_title = str(matched.get("title") or "").strip()
     heard_artist = str(matched.get("subtitle") or "").strip()
     if not heard_title:
+        return None
+    if _has_non_latin(heard_title) or _has_non_latin(heard_artist):
         return None
 
     if title and not titles_match(title, heard_title):
@@ -4383,7 +4437,7 @@ def main():
                 return None
             embed_metadata(mp3, enriched, embed_lyrics=should_embed_lyrics)
             print("Finished")
-            return track_key(enriched)
+            return enriched.get("_key") or track_key(enriched)
 
         results = download_tracks_parallel(tracks, process_track)
         for result in results:

@@ -1202,3 +1202,19 @@ def test_is_on_ipod_matches_device_track(monkeypatch):
 
     assert sync.is_on_ipod({"title": "Starlight", "artist": "Muse"})
     assert sync.is_on_ipod({"title": "Other", "artist": "Muse"}) is False
+
+
+def test_clean_youtube_playlist_metadata():
+    assert sync._clean_yt_uploader("S.Kiyotaka & Omega Tribe - Topic") == "S.Kiyotaka & Omega Tribe"
+    assert sync._clean_yt_uploader("中島みゆき公式チャンネル") == "中島みゆき"
+    assert sync._clean_yt_uploader("槇原敬之 Official Channel") == "槇原敬之"
+    assert sync._clean_yt_title("地上の星 / 中島みゆき [公式]", "中島みゆき") == "地上の星"
+    assert sync._clean_yt_title("Mou Koinante Shinai", "槇原敬之") == "Mou Koinante Shinai"
+
+
+def test_has_non_latin_skips_shazam_verification(monkeypatch):
+    assert sync._has_non_latin("槇原敬之")
+    assert sync._has_non_latin("地上の星")
+    assert not sync._has_non_latin("Radiohead")
+    monkeypatch.setattr(sync, "VERIFY_DOWNLOADS", True)
+    assert sync._verify_audio_identity("missing.mp3", "地上の星", "中島みゆき") is None
