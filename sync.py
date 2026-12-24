@@ -3146,6 +3146,137 @@ def _itunes_track_info(track):
     }
 
 
+def _itunes_playlist_id(playlist):
+    try:
+        value = getattr(playlist, "playlistID")
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    return _itunes_id(playlist)
+
+
+def _list_user_playlists(source):
+    """Fresh snapshot of user playlists: name, playlist id, member track ids."""
+    out = []
+    try:
+        pls = source.Playlists
+    except Exception:
+        return out
+    for i in range(1, pls.Count + 1):
+        try:
+            pl = pls.Item(i)
+            if int(getattr(pl, "Kind", 0) or 0) != 2:
+                continue
+            ids = set()
+            for j in range(1, pl.Tracks.Count + 1):
+                ids.add(_itunes_id(pl.Tracks.Item(j)))
+            out.append({
+                "name": str(pl.Name),
+                "playlist_id": _itunes_playlist_id(pl),
+                "ids": ids,
+            })
+        except Exception:
+            continue
+    return out
+
+
+def _find_user_playlist(source, playlist_id):
+    try:
+        pls = source.Playlists
+    except Exception:
+        return None
+    for i in range(1, pls.Count + 1):
+        try:
+            pl = pls.Item(i)
+            if int(getattr(pl, "Kind", 0) or 0) == 2 and _itunes_playlist_id(pl) == str(playlist_id):
+                return pl
+        except Exception:
+            continue
+    return None
+
+
+def _delete_user_playlist(source, playlist_id):
+    """Delete one playlist by id, re-fetching it first.
+
+    iTunes COM invalidates every other playlist wrapper from the same snapshot
+    after a delete, so callers must not reuse old playlist objects.
+    """
+    pl = _find_user_playlist(source, playlist_id)
+    if pl is None:
+        return True
+    try:
+        pl.Delete()
+        return True
+    except Exception as e:
+        console.print(f"[warning]Could not delete playlist ({playlist_id}): {e}[/warning]")
+        return False
+
+
+def _fresh_library_entries(library):
+    entries = []
+    try:
+        total = int(library.Tracks.Count)
+    except Exception:
+        return entries
+    for i in range(1, total + 1):
+        try:
+            com = library.Tracks.Item(i)
+            entries.append((com, _itunes_track_info(com)))
+        except Exception:
+            continue
+    return entries
+
+
+def _index_entries(entries):
+    by_name = {}
+    by_location = {}
+    by_id = {}
+    for com, info in entries:
+        by_name.setdefault((clean_str(info["name"]), clean_str(info["artist"])), []).append((com, info))
+        if info["location"]:
+            try:
+                by_location[str(Path(info["location"]).resolve()).lower()] = (com, info)
+            except Exception:
+                pass
+        if info["persistent_id"]:
+            by_id[info["persistent_id"]] = (com, info)
+    return by_name, by_location, by_id
+
+
+def _find_library_track_by_id(library, track_id):
+    if not track_id:
+        return None
+    try:
+        total = int(library.Tracks.Count)
+    except Exception:
+        return None
+    for i in range(1, total + 1):
+        try:
+            com = library.Tracks.Item(i)
+            if _itunes_id(com) == str(track_id):
+                return com
+        except Exception:
+            continue
+    return None
+
+
+def _ensure_single_playlist(source, app, name):
+    entries = [e for e in _list_user_playlists(source) if e["name"] == name]
+    if len(entries) > 1:
+        keep = max(entries, key=lambda e: len(e["ids"]))
+        for entry in entries:
+            if entry["playlist_id"] != keep["playlist_id"]:
+                _delete_user_playlist(source, entry["playlist_id"])
+        return _find_user_playlist(source, keep["playlist_id"])
+    if entries:
+        return _find_user_playlist(source, entries[0]["playlist_id"])
+    try:
+        return app.CreatePlaylist(name)
+    except Exception:
+        return None
+
+
 def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, launch=True):
     """Idempotently add the canonical library + playlists to iTunes and merge
     duplicate library entries (keeping the canonical file)."""
@@ -3153,6 +3284,11 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
         import win32com.client as win32
     except Exception:
         return {"error": "pywin32 is not installed"}
+    try:
+        import pythoncom
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
 
     try:
         if not launch:
@@ -3173,17 +3309,10 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
         app = win32.Dispatch("iTunes.Application")
         library = app.LibraryPlaylist
         source = app.LibrarySource
-        total = int(library.Tracks.Count)
     except Exception as e:
         return {"error": f"iTunes COM unavailable ({e})"}
 
-    entries = []
-    for i in range(1, total + 1):
-        try:
-            com = library.Tracks.Item(i)
-            entries.append((com, _itunes_track_info(com)))
-        except Exception:
-            continue
+    entries = _fresh_library_entries(library)
 
     # Drop library entries whose file we moved/deleted (e.g. migration renames).
     stale_removed = 0
@@ -3209,18 +3338,7 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
             kept_entries.append((com, info))
         entries = kept_entries
 
-    by_name = {}
-    by_location = {}
-    by_id = {}
-    for com, info in entries:
-        by_name.setdefault((clean_str(info["name"]), clean_str(info["artist"])), []).append((com, info))
-        if info["location"]:
-            try:
-                by_location[str(Path(info["location"]).resolve()).lower()] = (com, info)
-            except Exception:
-                pass
-        if info["persistent_id"]:
-            by_id[info["persistent_id"]] = (com, info)
+    by_name, by_location, by_id = _index_entries(entries)
 
     def find_existing(record):
         stored_id = str(record.get("itunes_persistent_id") or "")
@@ -3246,63 +3364,6 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
             if not want or not info["duration"] or abs(info["duration"] - want) <= 3:
                 return com, info
         return None, None
-
-    playlists = {}
-    try:
-        pls = source.Playlists
-        for i in range(1, pls.Count + 1):
-            try:
-                pl = pls.Item(i)
-                name = str(pl.Name)
-                # 2 = user playlist; skip library/movie/podcast sources.
-                if int(getattr(pl, "Kind", 0) or 0) != 2:
-                    continue
-            except Exception:
-                continue
-            ids = set()
-            try:
-                for j in range(1, pl.Tracks.Count + 1):
-                    ids.add(_itunes_id(pl.Tracks.Item(j)))
-            except Exception:
-                pass
-            playlists.setdefault(name, []).append({"obj": pl, "ids": ids})
-    except Exception:
-        pass
-
-    def ensure_playlist(name):
-        entries = playlists.get(name) or []
-        if entries:
-            keep = entries[0]
-            for extra in entries[1:]:
-                if not dry_run:
-                    try:
-                        extra["obj"].Delete()
-                    except Exception as e:
-                        console.print(f"[warning]Could not delete duplicate playlist {name}: {e}[/warning]")
-            playlists[name] = [keep]
-            return keep
-        obj = None
-        if not dry_run:
-            try:
-                obj = app.CreatePlaylist(name)
-            except Exception:
-                obj = None
-        entry = {"obj": obj, "ids": set()}
-        playlists[name] = [entry]
-        return entry
-
-    def add_to_playlist(name, com, info):
-        entry = ensure_playlist(name)
-        pid = info["persistent_id"]
-        if pid in entry["ids"]:
-            return False
-        if not dry_run and entry["obj"] is not None:
-            try:
-                entry["obj"].AddTrack(com)
-            except Exception:
-                return False
-        entry["ids"].add(pid)
-        return True
 
     manifest = load_library()
     added = matched = missing = failed = 0
@@ -3338,52 +3399,85 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
             matched += 1
         record["itunes_persistent_id"] = info["persistent_id"]
         mark_delivered(manifest, key, record)
-        imported[key] = (com, info)
-        add_to_playlist("All Music", com, info)
+        imported[key] = info
 
-    # Playlists mirror the current manifests: old same-name playlists are
-    # removed and one fresh list is created with this run's tracks. "All Music"
-    # stays add-only.
-    for name, keys in load_playlists().items():
-        if name == "All Music":
-            continue
-        desired = [imported[k] for k in keys if k in imported]
-        desired_ids = {info["persistent_id"] for _, info in desired}
-        pl_entries = playlists.get(name, [])
-        if dry_run:
-            continue
-        if not desired:
+    # Playlists mirror the current manifests: all same-name copies are removed
+    # and one fresh list is created with this run's tracks. "All Music" is
+    # add-only. Deleting any playlist invalidates COM wrappers from earlier
+    # snapshots (playlists and tracks), so deletions happen first and tracks are
+    # re-read fresh before adding anything.
+    if not dry_run:
+        all_music = _ensure_single_playlist(source, app, "All Music")
+        all_music_id = _itunes_playlist_id(all_music) if all_music is not None else ""
+        creations = []
+        for name, keys in load_playlists().items():
+            if name == "All Music":
+                continue
+            desired = [imported[k] for k in keys if k in imported]
+            desired_ids = {info["persistent_id"] for info in desired}
+            pl_entries = [e for e in _list_user_playlists(source) if e["name"] == name]
+            if not desired:
+                for entry in pl_entries:
+                    _delete_user_playlist(source, entry["playlist_id"])
+                continue
+            matching = next((e for e in pl_entries if e["ids"] == desired_ids), None)
+            if matching is not None:
+                for entry in pl_entries:
+                    if entry["playlist_id"] != matching["playlist_id"]:
+                        _delete_user_playlist(source, entry["playlist_id"])
+                continue
             for entry in pl_entries:
+                _delete_user_playlist(source, entry["playlist_id"])
+            creations.append((name, desired))
+
+        entries = _fresh_library_entries(library)
+        by_name, by_location, by_id = _index_entries(entries)
+
+        if all_music_id:
+            all_music = _find_user_playlist(source, all_music_id)
+            if all_music is not None:
                 try:
-                    entry["obj"].Delete()
-                except Exception as e:
-                    console.print(f"[warning]Could not delete playlist {name}: {e}[/warning]")
-            playlists.pop(name, None)
-            continue
-        matching = next((e for e in pl_entries if e["ids"] == desired_ids), None)
-        if matching is not None:
-            for entry in pl_entries:
-                if entry is matching:
+                    existing_ids = {
+                        _itunes_id(all_music.Tracks.Item(j))
+                        for j in range(1, all_music.Tracks.Count + 1)
+                    }
+                except Exception:
+                    existing_ids = set()
+                for info in imported.values():
+                    pid = info["persistent_id"]
+                    if pid in existing_ids:
+                        continue
+                    pair = by_id.get(pid)
+                    if not pair:
+                        continue
+                    try:
+                        all_music.AddTrack(pair[0])
+                        existing_ids.add(pid)
+                    except Exception:
+                        pass
+
+        for name, desired in creations:
+            try:
+                new_playlist = app.CreatePlaylist(name)
+            except Exception:
+                new_playlist = None
+            if new_playlist is None:
+                continue
+            for info in desired:
+                pair = by_id.get(info["persistent_id"])
+                if not pair:
                     continue
                 try:
-                    entry["obj"].Delete()
-                except Exception as e:
-                    console.print(f"[warning]Could not delete duplicate playlist {name}: {e}[/warning]")
-            playlists[name] = [matching]
-            continue
-        for entry in pl_entries:
-            try:
-                entry["obj"].Delete()
-            except Exception as e:
-                console.print(f"[warning]Could not delete playlist {name}: {e}[/warning]")
-        playlists.pop(name, None)
-        ensure_playlist(name)
-        for com, info in desired:
-            add_to_playlist(name, com, info)
+                    new_playlist.AddTrack(pair[0])
+                except Exception:
+                    pass
 
     duplicates_removed = 0
     files_deleted = 0
     if delete_duplicates:
+        if not dry_run:
+            entries = _fresh_library_entries(library)
+            by_name, by_location, by_id = _index_entries(entries)
         canonical = {
             str((MUSIC_DIR / rec["path"]).resolve()).lower()
             for rec in manifest["tracks"].values()
@@ -3416,18 +3510,21 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
                 duplicates_removed += 1
                 if dry_run:
                     continue
-                for name, entries_list in playlists.items():
-                    for entry in entries_list:
-                        if info["persistent_id"] in entry["ids"] and keeper[1]["persistent_id"] not in entry["ids"]:
+                keeper_com = _find_library_track_by_id(library, keeper[1]["persistent_id"])
+                for entry in _list_user_playlists(source):
+                    if info["persistent_id"] in entry["ids"] and keeper[1]["persistent_id"] not in entry["ids"]:
+                        pl = _find_user_playlist(source, entry["playlist_id"])
+                        if pl is not None and keeper_com is not None:
                             try:
-                                entry["obj"].AddTrack(keeper[0])
-                                entry["ids"].add(keeper[1]["persistent_id"])
+                                pl.AddTrack(keeper_com)
                             except Exception:
                                 pass
-                try:
-                    com.Delete()
-                except Exception:
-                    continue
+                duplicate_com = _find_library_track_by_id(library, info["persistent_id"])
+                if duplicate_com is not None:
+                    try:
+                        duplicate_com.Delete()
+                    except Exception:
+                        continue
                 if delete_files and info["location"]:
                     duplicate_file = Path(info["location"])
                     try:
@@ -3450,25 +3547,27 @@ def import_to_itunes(dry_run=False, delete_duplicates=True, delete_files=True, l
             continue
         missing_keys.add(key)
         stored_id = str(record.get("itunes_persistent_id") or "")
-        com = by_id.get(stored_id, (None, None))[0] if stored_id else None
+        if dry_run:
+            if stored_id:
+                stale_removed += 1
+            continue
+        com = _find_library_track_by_id(library, stored_id) if stored_id else None
         if com is None:
             try:
                 location = str((MUSIC_DIR / record["path"]).resolve()).lower()
             except Exception:
                 location = ""
-            entry = by_location.get(location)
-            com = entry[0] if entry else None
+            for candidate_com, candidate_info in _fresh_library_entries(library):
+                if candidate_info["location"] and str(Path(candidate_info["location"]).resolve()).lower() == location:
+                    com = candidate_com
+                    break
         if com is not None:
-            if dry_run:
+            try:
+                com.Delete()
                 stale_removed += 1
-            else:
-                try:
-                    com.Delete()
-                    stale_removed += 1
-                except Exception:
-                    pass
-        if not dry_run:
-            del manifest["tracks"][key]
+            except Exception:
+                pass
+        del manifest["tracks"][key]
 
     if missing_keys and not dry_run:
         for name, keys in load_playlists().items():
@@ -3581,6 +3680,11 @@ def scan_ipod(launch=False):
         import win32com.client as win32
     except Exception:
         return {"error": "pywin32 is not installed"}
+    try:
+        import pythoncom
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
     if not launch and not _itunes_running():
         return {"error": "iTunes is not running"}
     try:
@@ -3609,7 +3713,7 @@ def scan_ipod(launch=False):
                 "name": name,
                 "kind": kind,
                 "tracks": count,
-                "id": _itunes_id(pl),
+                "id": _itunes_playlist_id(pl),
             })
             if kind == 1:
                 main_pl = pl
@@ -3669,6 +3773,11 @@ def clean_ipod(fix=False):
     except Exception:
         return {"error": "pywin32 is not installed"}
     try:
+        import pythoncom
+        pythoncom.CoInitialize()
+    except Exception:
+        pass
+    try:
         app = win32.Dispatch("iTunes.Application")
     except Exception as e:
         return {"error": f"iTunes COM unavailable ({e})"}
@@ -3688,7 +3797,7 @@ def clean_ipod(fix=False):
             pl = pls.Item(i)
             name = str(pl.Name)
             kind = int(getattr(pl, "Kind", 0) or 0)
-            pid = _itunes_id(pl)
+            pid = _itunes_playlist_id(pl)
             count = int(pl.Tracks.Count)
         except Exception:
             continue
@@ -3735,7 +3844,7 @@ def clean_ipod(fix=False):
                     if name in builtin:
                         continue
                     current_groups.setdefault(name, []).append(
-                        (_itunes_id(pl), int(pl.Tracks.Count))
+                        (_itunes_playlist_id(pl), int(pl.Tracks.Count))
                     )
                 remaining = []
                 for name, items in current_groups.items():
