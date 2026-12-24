@@ -226,3 +226,7 @@ config.json
 # Local tests and design docs
 tests/
 docs/
+
+# Browser cookies for yt-dlp (never commit)
+cookies.txt
+cookie.txt

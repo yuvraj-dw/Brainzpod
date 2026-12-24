@@ -105,6 +105,10 @@ DEFAULT_LIMIT = int(CONFIG.get("playlist_limit", 20))
 RUN_WORKERS = None
 EMBED_LYRICS = bool(CONFIG.get("embed_lyrics", True))
 AUTO_IMPORT_ITUNES = bool(CONFIG.get("auto_import_itunes", True))
+# YouTube cookies: use cookies.txt when present, else optionally pull from a
+# browser via yt-dlp (e.g. "chrome" or "chrome:C:\\path\\to\\Profile").
+COOKIES_FILE = str(CONFIG.get("cookies_file", "cookies.txt") or "cookies.txt")
+COOKIES_FROM_BROWSER = str(CONFIG.get("cookies_from_browser", "") or "")
 # Skip playlist tracks already present on a connected iPod (prevents duplicate
 # songs when a playlist is dragged on in manual mode).
 SKIP_IPOD_TRACKS = bool(CONFIG.get("skip_ipod_tracks", True))
@@ -147,6 +151,65 @@ def _get_with_retries(url, label="Request", **kwargs):
                 time.sleep(0.8 * (attempt + 1))
     print(f"{label} failed:", last_error)
     return None
+
+
+def _cookies_path():
+    path = Path(COOKIES_FILE)
+    if not path.is_absolute():
+        path = Path(__file__).resolve().parent / path
+    return path
+
+
+def _ytdlp_cookie_args():
+    """--cookies cookies.txt when present, else --cookies-from-browser."""
+    path = _cookies_path()
+    try:
+        if path.is_file() and path.stat().st_size > 0:
+            return ["--cookies", str(path)]
+    except OSError:
+        pass
+    if COOKIES_FROM_BROWSER:
+        return ["--cookies-from-browser", COOKIES_FROM_BROWSER]
+    return []
+
+
+def save_cookies(browser_spec=None):
+    """Extract browser cookies (YouTube) into cookies.txt for yt-dlp."""
+    spec = (browser_spec or COOKIES_FROM_BROWSER or "").strip()
+    if not spec:
+        console.print(
+            "[warning]Set cookies_from_browser in config.json "
+            '(e.g. "chrome" or "chrome:C:\\\\path\\\\to\\\\Profile").[/warning]'
+        )
+        return False
+    try:
+        from yt_dlp.cookies import SUPPORTED_BROWSERS, extract_cookies_from_browser
+    except Exception as e:
+        console.print(f"[danger]yt-dlp cookie support unavailable: {e}[/danger]")
+        return False
+
+    if ":" in spec:
+        browser, profile = spec.split(":", 1)
+    else:
+        browser, profile = spec, None
+    browser = browser.strip().lower()
+    if browser not in SUPPORTED_BROWSERS:
+        console.print(f"[danger]Unsupported browser: {browser}[/danger]")
+        return False
+
+    try:
+        jar = extract_cookies_from_browser(browser, profile.strip() if profile else None)
+        path = _cookies_path()
+        jar.save(str(path), ignore_discard=True, ignore_expires=True)
+        console.print(f"[success]Saved {len(jar)} cookies to {path}[/success]")
+        return True
+    except Exception as e:
+        console.print(f"[danger]Cookie extraction failed: {e}[/danger]")
+        console.print(
+            "[warning]Close the browser completely (background processes too) "
+            "and try again, or export a Netscape cookies.txt manually.[/warning]"
+        )
+        return False
 
 
 def sanitize(name):
@@ -465,7 +528,8 @@ def get_lastfm_weekly_tracks(limit=20):
 
 def get_youtube_tracks(url):
     console.print(f"  [info]Parsing YouTube Playlist:[/info] {url}")
-    cmd = [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--dump-json", url]
+    cmd = [sys.executable, "-m", "yt_dlp", "--flat-playlist", "--dump-json",
+           *_ytdlp_cookie_args(), url]
     result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                             errors="ignore", creationflags=_NO_WINDOW)
     
@@ -1982,6 +2046,7 @@ def download_song(track, outdir=None, filename_stem=None, playlist=None):
             "bestaudio/best",
             "--no-playlist",
             "--no-update",
+            *_ytdlp_cookie_args(),
             # Let yt-dlp fetch the current JS challenge solver; the bundled one
             # goes stale and produces "addOnDisposeCallback" errors.
             "--remote-components",
@@ -4122,6 +4187,13 @@ def main():
     )
 
     parser.add_argument(
+        "--browser",
+        type=str,
+        default="",
+        help='For cookies: browser spec, e.g. "chrome" or "chrome:C:\\path\\to\\Profile"'
+    )
+
+    parser.add_argument(
         "--playlist-url",
         action="append",
         default=[],
@@ -4150,6 +4222,10 @@ def main():
             limit=args.limit if (args.limit or 0) > 0 else 0,
             dry_run=args.dry_run,
         )
+        return
+
+    if args.mode == "cookies":
+        save_cookies(args.browser or None)
         return
 
     if args.mode == "migrate":

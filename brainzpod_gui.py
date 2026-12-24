@@ -2020,6 +2020,9 @@ class ToolsPage(Page):
         ("Clean iPod", "Clean duplicate playlists in iTunes and sync the "
          "connected iPod. Songs stay on the device.",
          "Clean iPod", "clean_ipod"),
+        ("Refresh YouTube cookies", "Export YouTube cookies from the configured "
+         "browser into cookies.txt for yt-dlp.",
+         "Refresh cookies", "cookies"),
     ]
 
     def __init__(self, app):
@@ -2082,6 +2085,8 @@ class ToolsPage(Page):
                 self.app.log("Clean iPod cancelled.", "muted")
                 return
             self.app.run_command(["device", "--fix"], "Clean iPod")
+        elif key == "cookies":
+            self.app.run_command(["cookies"], "Refresh YouTube cookies")
 
 
 class SettingsPage(Page):

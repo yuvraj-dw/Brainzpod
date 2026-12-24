@@ -9,6 +9,8 @@
   "auto_import_itunes": true,
   "skip_ipod_tracks": true,
   "playlist_include_existing": true,
+  "cookies_file": "cookies.txt",
+  "cookies_from_browser": "",
   "verify_downloads": true,
   "prefer_explicit": true,
   "bad_words": [
